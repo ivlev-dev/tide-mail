@@ -193,15 +193,11 @@ fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
 }
 
 fn lookup_txt(name: &str) -> Result<Vec<String>, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
     let resolver = Resolver::builder_tokio()
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
-    let lookup = runtime
+    let lookup = crate::runtime::shared()
         .block_on(resolver.txt_lookup(name))
         .map_err(|error| error.to_string())?;
     Ok(lookup
@@ -223,15 +219,11 @@ pub struct DaneRecord {
 }
 
 pub fn lookup_dane(host: &str) -> Result<Vec<DaneRecord>, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
     let resolver = Resolver::builder_tokio()
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
-    let lookup = match runtime.block_on(resolver.lookup(host, RecordType::TLSA)) {
+    let lookup = match crate::runtime::shared().block_on(resolver.lookup(host, RecordType::TLSA)) {
         Ok(lookup) => lookup,
         Err(error)
             if error

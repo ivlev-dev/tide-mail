@@ -216,7 +216,13 @@ async fn handle_connection(
 }
 
 fn received_hops(raw: &[u8]) -> usize {
-    raw.split(|byte| *byte == b'\n')
+    let end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(raw.len());
+    raw[..end]
+        .split(|byte| *byte == b'\n')
         .filter(|line| {
             line.get(..9)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Received:"))

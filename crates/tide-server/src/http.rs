@@ -462,7 +462,7 @@ async fn route(
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
             .ok_or_else(|| ApiError::not_found("attachment not found"))?;
-        return send_attachment(conn, attachment, &data)
+        return send_attachment(conn, attachment, data)
             .await
             .map_err(|error| ApiError::internal(error.to_string()));
     }
@@ -883,7 +883,7 @@ async fn send_raw(
 async fn send_attachment(
     conn: &mut BufferedConn,
     attachment: &tide_core::Attachment,
-    data: &[u8],
+    data: Vec<u8>,
 ) -> std::io::Result<()> {
     let filename = attachment
         .filename
@@ -914,8 +914,8 @@ async fn send_attachment(
         data.len(),
         conn.cors_origin()
     );
-    conn.write_all(headers.as_bytes()).await?;
-    conn.write_all(data).await
+    conn.write_owned(headers.into_bytes()).await?;
+    conn.write_owned(data).await
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -963,7 +963,7 @@ async fn send_proto<T: SilentProto>(
     let body = value
         .encode()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-    send_response(conn, status, "application/silent", &body).await
+    send_response_owned(conn, status, "application/silent", body).await
 }
 
 async fn send_error(
@@ -980,7 +980,7 @@ async fn send_error(
     let body = error
         .encode()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-    send_response(conn, status, "application/silent", &body).await
+    send_response_owned(conn, status, "application/silent", body).await
 }
 
 async fn send_response(
@@ -988,6 +988,15 @@ async fn send_response(
     status: u16,
     content_type: &str,
     body: &[u8],
+) -> std::io::Result<()> {
+    send_response_owned(conn, status, content_type, body.to_vec()).await
+}
+
+async fn send_response_owned(
+    conn: &mut BufferedConn,
+    status: u16,
+    content_type: &str,
+    body: Vec<u8>,
 ) -> std::io::Result<()> {
     let reason = status_text(status);
     let connection = if conn.keep_alive() {
@@ -1000,9 +1009,9 @@ async fn send_response(
         body.len(),
         conn.cors_origin()
     );
-    conn.write_all(headers.as_bytes()).await?;
+    conn.write_owned(headers.into_bytes()).await?;
     if !body.is_empty() {
-        conn.write_all(body).await?;
+        conn.write_owned(body).await?;
     }
     Ok(())
 }

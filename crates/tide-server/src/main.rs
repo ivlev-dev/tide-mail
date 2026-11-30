@@ -9,6 +9,7 @@ mod mime_build;
 mod net;
 mod outbound;
 mod reporting;
+mod runtime;
 mod scan_queue;
 mod security;
 mod smtp;

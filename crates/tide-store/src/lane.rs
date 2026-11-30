@@ -211,7 +211,6 @@ struct LaneState {
     checkpoint_head: u64,
     checkpoint_seq: u64,
     durability: Durability,
-    ring: IoUring,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,13 +227,6 @@ fn run_lane(
     rx: Receiver<LaneCommand>,
     init_tx: mpsc::Sender<Result<(), StoreError>>,
 ) {
-    let ring = match IoUring::new(32) {
-        Ok(ring) => ring,
-        Err(error) => {
-            let _ = init_tx.send(Err(StoreError::Io(error)));
-            return;
-        }
-    };
     let data_start = base + LANE_HEADER_SIZE;
     let data_end = base + capacity;
     let head = head.clamp(data_start, data_end);
@@ -248,7 +240,6 @@ fn run_lane(
         checkpoint_head,
         checkpoint_seq,
         durability,
-        ring,
     };
     if init_tx.send(Ok(())).is_err() {
         return;
@@ -329,14 +320,13 @@ fn run_lane(
         if group.is_empty() {
             continue;
         }
-        let mut buffer = Vec::with_capacity(total_bytes as usize);
-        for item in &group {
-            buffer.extend_from_slice(&item.encoded);
-        }
-        if let Err(error) = write_all_at(
-            &mut state.ring,
+        let parts = group
+            .iter()
+            .map(|item| item.encoded.as_slice())
+            .collect::<Vec<_>>();
+        if let Err(error) = write_iovecs_at(
             state.fd,
-            &buffer,
+            &parts,
             state.head,
             state.durability == Durability::DataSync,
         ) {
@@ -415,6 +405,60 @@ fn persist_lane_header(file: &File, state: &LaneState) -> Result<(), StoreError>
         state.base,
         true,
     )?;
+    Ok(())
+}
+
+pub(crate) fn write_iovecs_at(
+    fd: RawFd,
+    parts: &[&[u8]],
+    offset: u64,
+    durable: bool,
+) -> Result<(), StoreError> {
+    let mut iovecs = parts
+        .iter()
+        .map(|slice| libc::iovec {
+            iov_base: slice.as_ptr() as *mut libc::c_void,
+            iov_len: slice.len(),
+        })
+        .collect::<Vec<_>>();
+    let mut offset = offset;
+    let mut start = 0usize;
+    while start < iovecs.len() {
+        let flags = if durable { libc::RWF_DSYNC } else { 0 };
+        let result = unsafe {
+            libc::pwritev2(
+                fd,
+                iovecs[start..].as_ptr(),
+                (iovecs.len() - start) as i32,
+                offset as i64,
+                flags,
+            )
+        };
+        if result < 0 {
+            return Err(StoreError::Io(std::io::Error::last_os_error()));
+        }
+        let mut written = result as usize;
+        if written == 0 {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "pwritev2 returned zero",
+            )));
+        }
+        offset += written as u64;
+        while written > 0 && start < iovecs.len() {
+            let length = iovecs[start].iov_len;
+            if written >= length {
+                written -= length;
+                start += 1;
+            } else {
+                iovecs[start].iov_base = unsafe {
+                    (iovecs[start].iov_base as *mut u8).add(written) as *mut libc::c_void
+                };
+                iovecs[start].iov_len -= written;
+                written = 0;
+            }
+        }
+    }
     Ok(())
 }
 

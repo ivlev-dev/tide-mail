@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::BufReader;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::Mutex;
+
+use crate::config::DkimSettings;
 use hickory_resolver::Resolver;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RData;
@@ -16,9 +19,6 @@ use mail_auth::{
     headers::HeaderWriter,
     spf::verify::SpfParameters,
 };
-use tokio::runtime::Builder;
-
-use crate::config::DkimSettings;
 
 pub struct Verification {
     pub header: String,
@@ -53,11 +53,7 @@ pub fn verify(
     recipients: Vec<String>,
     raw: Vec<u8>,
 ) -> Result<Verification, String> {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    runtime.block_on(async move {
+    crate::runtime::shared().block_on(async move {
         let resolver = Resolver::builder_tokio()
             .map_err(|error| error.to_string())?
             .build()
@@ -206,13 +202,24 @@ pub fn sign_outbound(
     Ok(signed)
 }
 
+fn key_bytes(path: &PathBuf) -> Result<Arc<Vec<u8>>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(bytes) = cache.lock().get(path).cloned() {
+        return Ok(bytes);
+    }
+    let bytes = Arc::new(std::fs::read(path).map_err(|error| error.to_string())?);
+    cache.lock().insert(path.clone(), Arc::clone(&bytes));
+    Ok(bytes)
+}
+
 fn signing_key(settings: &DkimSettings) -> Result<RsaKey<Sha256>, String> {
     let key_path = settings
         .private_key_path
         .as_ref()
         .ok_or_else(|| "private key is not configured".to_string())?;
-    let file = File::open(key_path).map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
+    let bytes = key_bytes(key_path)?;
+    let mut reader = bytes.as_slice();
     let key = rustls_pemfile::private_key(&mut reader)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "no private key in PEM".to_string())?;
@@ -238,11 +245,7 @@ fn sign_arc(
     let arc_output = if has_header(raw, b"arc-seal:") {
         let authenticator = authenticator
             .ok_or_else(|| "ARC verifier is not configured for chain continuation".to_string())?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?;
-        runtime.block_on(authenticator.verify_arc(&message))
+        crate::runtime::shared().block_on(authenticator.verify_arc(&message))
     } else {
         ArcOutput::default()
     };
@@ -292,12 +295,8 @@ fn sign_dkim2(
             .ok_or_else(|| "DKIM2 verifier is not configured for chain continuation".to_string())?;
         let message =
             AuthenticatedMessage::parse(raw).ok_or_else(|| "message parse failed".to_string())?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?;
-        let output =
-            runtime.block_on(authenticator.verify_dkim2(&message, Envelope::new(from, recipients)));
+        let output = crate::runtime::shared()
+            .block_on(authenticator.verify_dkim2(&message, Envelope::new(from, recipients)));
         if !matches!(output.result(), Dkim2Result::Pass) {
             return Err("incoming DKIM2 chain did not verify".into());
         }
@@ -322,16 +321,7 @@ fn has_header(raw: &[u8], name: &[u8]) -> bool {
 }
 
 pub fn sign_dkim(settings: &DkimSettings, raw: &[u8]) -> Result<Vec<u8>, String> {
-    let key_path = settings
-        .private_key_path
-        .as_ref()
-        .ok_or_else(|| "DKIM private key is not configured".to_string())?;
-    let file = File::open(key_path).map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
-    let key = rustls_pemfile::private_key(&mut reader)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "no private key in DKIM PEM".to_string())?;
-    let key = RsaKey::<Sha256>::from_key_der(key).map_err(|error| error.to_string())?;
+    let key = signing_key(settings)?;
     let signature = DkimSigner::from_key(key)
         .domain(&settings.domain)
         .selector(&settings.selector)

@@ -209,6 +209,10 @@ impl BufferedConn {
         self.conn.write_all(bytes.to_vec()).await
     }
 
+    pub async fn write_owned(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        self.conn.write_all(bytes).await
+    }
+
     pub async fn start_tls(&mut self, acceptor: &TlsAcceptor) -> io::Result<()> {
         self.buffer.clear();
         self.start = 0;

@@ -115,12 +115,13 @@ pub fn encode_batch(lane_id: u16, seq: u64, batch: &NewBatch) -> Result<Vec<u8>,
         )));
     }
 
-    let mut records_buf = Vec::new();
+    let mut out = Vec::with_capacity(BATCH_HEADER_SIZE + BATCH_FOOTER_SIZE);
+    out.resize(BATCH_HEADER_SIZE, 0);
     for record in &batch.records {
-        encode_record(record, &mut records_buf)?;
+        encode_record(record, &mut out)?;
     }
 
-    let unaligned = BATCH_HEADER_SIZE as u64 + records_buf.len() as u64 + BATCH_FOOTER_SIZE as u64;
+    let unaligned = out.len() as u64 + BATCH_FOOTER_SIZE as u64;
     let total_len = align_up(unaligned, BATCH_ALIGN);
     if total_len > MAX_BATCH_SIZE {
         return Err(StoreError::invalid_batch(format!(
@@ -129,7 +130,7 @@ pub fn encode_batch(lane_id: u16, seq: u64, batch: &NewBatch) -> Result<Vec<u8>,
     }
     let total_len_usize =
         usize::try_from(total_len).map_err(|_| StoreError::invalid_batch("batch size overflow"))?;
-    let mut out = vec![0u8; total_len_usize];
+    out.resize(total_len_usize, 0);
     let total_len_u32 =
         u32::try_from(total_len).map_err(|_| StoreError::invalid_batch("batch size overflow"))?;
     let record_count_u32 = u32::try_from(batch.records.len())
@@ -146,7 +147,6 @@ pub fn encode_batch(lane_id: u16, seq: u64, batch: &NewBatch) -> Result<Vec<u8>,
         record_count: record_count_u32,
     };
     write_batch_header(&mut out[..BATCH_HEADER_SIZE], &header);
-    out[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + records_buf.len()].copy_from_slice(&records_buf);
 
     let footer_offset = total_len_usize - BATCH_FOOTER_SIZE;
     let batch_crc = crc32c::crc32c(&out[..footer_offset]);
@@ -170,7 +170,8 @@ pub fn peek_batch_len(bytes: &[u8]) -> Result<u64, StoreError> {
         return Err(StoreError::invalid_batch("batch version mismatch"));
     }
     let stored_crc = read_u32(bytes, 44);
-    let mut copy = bytes[..BATCH_HEADER_SIZE].to_vec();
+    let mut copy = [0u8; BATCH_HEADER_SIZE];
+    copy.copy_from_slice(&bytes[..BATCH_HEADER_SIZE]);
     write_u32(&mut copy, 44, 0);
     if crc32c::crc32c(&copy) != stored_crc {
         return Err(StoreError::invalid_batch("batch header crc mismatch"));
@@ -211,7 +212,8 @@ pub fn decode_batch(bytes: &[u8]) -> Result<DecodedBatch, StoreError> {
     let footer_count = read_u32(footer, 12);
     let footer_batch_crc = read_u32(footer, 16);
     let footer_crc = read_u32(footer, 20);
-    let mut footer_copy = footer[..BATCH_FOOTER_SIZE].to_vec();
+    let mut footer_copy = [0u8; BATCH_FOOTER_SIZE];
+    footer_copy.copy_from_slice(&footer[..BATCH_FOOTER_SIZE]);
     write_u32(&mut footer_copy, 20, 0);
     if crc32c::crc32c(&footer_copy) != footer_crc {
         return Err(StoreError::invalid_batch("footer crc mismatch"));
@@ -302,15 +304,20 @@ pub fn decode_record_at(bytes: &[u8], record_index: usize) -> Result<Record, Sto
 
 fn encode_record(record: &Record, out: &mut Vec<u8>) -> Result<(), StoreError> {
     let mut flags = record.flags;
-    let mut payload = record.payload.clone();
-    if record.flags & RECORD_FLAG_NO_COMPRESS == 0 && payload.len() >= ZSTD_THRESHOLD {
-        let compressed = zstd::bulk::compress(&payload, 3)
-            .map_err(|err| StoreError::invalid_batch(format!("zstd compress: {err}")))?;
-        if compressed.len() + 32 < payload.len() {
-            payload = compressed;
-            flags |= RECORD_FLAG_ZSTD;
-        }
-    }
+    let compressed =
+        if record.flags & RECORD_FLAG_NO_COMPRESS == 0 && record.payload.len() >= ZSTD_THRESHOLD {
+            let compressed = zstd::bulk::compress(&record.payload, 3)
+                .map_err(|err| StoreError::invalid_batch(format!("zstd compress: {err}")))?;
+            if compressed.len() + 32 < record.payload.len() {
+                flags |= RECORD_FLAG_ZSTD;
+                Some(compressed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let payload = compressed.as_deref().unwrap_or(record.payload.as_slice());
 
     let key = record.key.as_bytes();
     let key_len =
@@ -335,11 +342,11 @@ fn encode_record(record: &Record, out: &mut Vec<u8>) -> Result<(), StoreError> {
     write_u32(header, 16, payload_len);
     write_u32(header, 20, record_len);
     write_u32(header, 24, crc32c::crc32c(key));
-    write_u32(header, 28, crc32c::crc32c(&payload));
+    write_u32(header, 28, crc32c::crc32c(payload));
     let header_crc = crc32c::crc32c(header);
     write_u32(header, 32, header_crc);
     out.extend_from_slice(key);
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(payload);
     Ok(())
 }
 
@@ -361,7 +368,8 @@ fn decode_record(bytes: &[u8]) -> Result<(usize, Record), StoreError> {
     let key_crc = read_u32(bytes, 24);
     let payload_crc = read_u32(bytes, 28);
     let header_crc = read_u32(bytes, 32);
-    let mut header_copy = bytes[..RECORD_HEADER_SIZE].to_vec();
+    let mut header_copy = [0u8; RECORD_HEADER_SIZE];
+    header_copy.copy_from_slice(&bytes[..RECORD_HEADER_SIZE]);
     write_u32(&mut header_copy, 32, 0);
     if crc32c::crc32c(&header_copy) != header_crc {
         return Err(StoreError::invalid_batch("record header crc mismatch"));
@@ -430,7 +438,8 @@ fn read_batch_header(bytes: &[u8]) -> Result<BatchHeaderFields, StoreError> {
         return Err(StoreError::invalid_batch("batch protocol version mismatch"));
     }
     let stored_crc = read_u32(bytes, 44);
-    let mut copy = bytes[..BATCH_HEADER_SIZE].to_vec();
+    let mut copy = [0u8; BATCH_HEADER_SIZE];
+    copy.copy_from_slice(&bytes[..BATCH_HEADER_SIZE]);
     write_u32(&mut copy, 44, 0);
     if crc32c::crc32c(&copy) != stored_crc {
         return Err(StoreError::invalid_batch("batch header crc mismatch"));

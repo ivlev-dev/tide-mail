@@ -3,8 +3,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::outbound::OutboundJob;
 
 pub fn is_dsn(raw: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&raw[..raw.len().min(8192)]).to_ascii_lowercase();
-    head.contains("multipart/report") && head.contains("report-type=delivery-status")
+    let head = &raw[..raw.len().min(8192)];
+    contains_ascii_case_insensitive(head, b"multipart/report")
+        && contains_ascii_case_insensitive(head, b"report-type=delivery-status")
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
 }
 
 pub fn is_auto_submitted(raw: &[u8]) -> bool {

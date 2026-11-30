@@ -1,4 +1,5 @@
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -151,30 +152,8 @@ impl From<&Message> for Doc {
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
-            to: message
-                .to
-                .iter()
-                .map(|address| {
-                    if let Some(name) = &address.name {
-                        format!("{name} <{}>", address.email)
-                    } else {
-                        address.email.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            cc: message
-                .cc
-                .iter()
-                .map(|address| {
-                    if let Some(name) = &address.name {
-                        format!("{name} <{}>", address.email)
-                    } else {
-                        address.email.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
+            to: String::new(),
+            cc: String::new(),
             from_addresses: message.from.clone(),
             to_addresses: message.to.clone(),
             cc_addresses: message.cc.clone(),
@@ -301,16 +280,14 @@ impl SearchIndex {
             Ok(value) => value,
             Err(_) => return,
         };
-        let subject_tokens = tokenize(&doc.subject);
-        let body_tokens = tokenize(&doc.body);
-        let from_tokens = tokenize(&doc.from);
-        let to_tokens = tokenize(&doc.to);
+        let mut subject_tokens = tokenize(&doc.subject);
+        let mut body_tokens = tokenize(&doc.body);
+        let mut from_tokens = tokenize(&doc.from);
         let length = subject_tokens.len() + body_tokens.len();
 
-        add_terms(&mut self.subject_terms, doc_id, &subject_tokens);
-        add_terms(&mut self.body_terms, doc_id, &body_tokens);
-        add_terms(&mut self.from_terms, doc_id, &from_tokens);
-        add_terms(&mut self.to_terms, doc_id, &to_tokens);
+        add_terms(&mut self.subject_terms, doc_id, &mut subject_tokens);
+        add_terms(&mut self.body_terms, doc_id, &mut body_tokens);
+        add_terms(&mut self.from_terms, doc_id, &mut from_tokens);
         let doc_id_value = doc.id.clone();
         self.slots.push(Slot {
             doc,
@@ -570,13 +547,23 @@ fn df_for(source: TermSource, index: &SearchIndex, term: &str) -> usize {
     }
 }
 
-fn add_terms(target: &mut Postings, doc_id: u32, tokens: &[String]) {
-    let mut counts: HashMap<&str, u32> = HashMap::new();
-    for token in tokens {
-        *counts.entry(token.as_str()).or_insert(0) += 1;
-    }
-    for (term, tf) in counts {
-        target.push(term, Posting { doc: doc_id, tf });
+fn add_terms(target: &mut Postings, doc_id: u32, tokens: &mut [String]) {
+    tokens.sort_unstable();
+    let mut index = 0;
+    while index < tokens.len() {
+        let term = tokens[index].as_str();
+        let mut end = index + 1;
+        while end < tokens.len() && tokens[end] == term {
+            end += 1;
+        }
+        target.push(
+            term,
+            Posting {
+                doc: doc_id,
+                tf: (end - index) as u32,
+            },
+        );
+        index = end;
     }
 }
 
@@ -669,10 +656,14 @@ fn tokenize(value: &str) -> Vec<String> {
 }
 
 fn push_token(word: &str, result: &mut Vec<String>) {
-    let lower = if word.is_ascii() {
-        word.to_ascii_lowercase()
+    let lower: Cow<'_, str> = if word.is_ascii() {
+        if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(word.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(word)
+        }
     } else {
-        word.to_lowercase()
+        Cow::Owned(word.to_lowercase())
     };
     let trimmed = lower.trim_matches(|character: char| {
         !character.is_alphanumeric() && character != '_' && character != '-'
@@ -936,6 +927,7 @@ pub struct ShardedIndexSnapshot {
 
 pub struct ShardedIndex {
     shards: Vec<RwLock<SearchIndex>>,
+    locations: RwLock<HashMap<String, usize>>,
     caches: Vec<RwLock<HashMap<SearchQuery, CachedSearch>>>,
     versions: Vec<std::sync::atomic::AtomicU64>,
     cache: RwLock<HashMap<SearchQuery, CachedSearch>>,
@@ -961,6 +953,7 @@ impl ShardedIndex {
             shards: (0..shards)
                 .map(|_| RwLock::new(SearchIndex::new()))
                 .collect(),
+            locations: RwLock::new(HashMap::new()),
             caches: (0..shards).map(|_| RwLock::new(HashMap::new())).collect(),
             versions: (0..shards)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -975,6 +968,10 @@ impl ShardedIndex {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn invalidate_shard(&self, shard: usize) {
         self.versions[shard].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.invalidate();
@@ -982,8 +979,15 @@ impl ShardedIndex {
 
     pub fn from_snapshot(snapshot: ShardedIndexSnapshot) -> Self {
         let shards = snapshot.shards.len().max(1);
+        let mut locations = HashMap::new();
+        for (shard, index) in snapshot.shards.iter().enumerate() {
+            for doc in index.iter() {
+                locations.insert(doc.id.clone(), shard);
+            }
+        }
         Self {
             shards: snapshot.shards.into_iter().map(RwLock::new).collect(),
+            locations: RwLock::new(locations),
             caches: (0..shards).map(|_| RwLock::new(HashMap::new())).collect(),
             versions: (0..shards)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -1013,20 +1017,20 @@ impl ShardedIndex {
     }
 
     fn find_shard(&self, id: &str) -> Option<usize> {
-        self.shards
-            .iter()
-            .position(|shard| shard.read().by_id.contains_key(id))
+        self.locations.read().get(id).copied()
     }
 
     pub fn insert(&self, message: &Message) {
         let shard = self.shard_for(&message.account_id);
         self.shards[shard].write().insert(message);
+        self.locations.write().insert(message.id.clone(), shard);
         self.invalidate_shard(shard);
     }
 
     pub fn delete(&self, id: &str) {
         if let Some(shard) = self.find_shard(id) {
             self.shards[shard].write().delete(id);
+            self.locations.write().remove(id);
             self.invalidate_shard(shard);
         }
     }
@@ -1056,21 +1060,20 @@ impl ShardedIndex {
             doc.account_id = account_id.to_string();
             doc.mailbox = mailbox.to_string();
             self.shards[target].write().insert_doc(doc);
+            self.locations.write().insert(id.to_string(), target);
             self.invalidate_shard(old_shard);
             self.invalidate_shard(target);
         }
     }
 
     pub fn get(&self, id: &str) -> Option<Doc> {
-        self.shards
-            .iter()
-            .find_map(|shard| shard.read().get(id).cloned())
+        let shard = self.find_shard(id)?;
+        self.shards[shard].read().get(id).cloned()
     }
 
     pub fn get_meta(&self, id: &str) -> Option<DocMeta> {
-        self.shards
-            .iter()
-            .find_map(|shard| shard.read().get(id).map(Doc::meta))
+        let shard = self.find_shard(id)?;
+        self.shards[shard].read().get(id).map(Doc::meta)
     }
 
     pub fn len(&self) -> usize {
@@ -1111,9 +1114,19 @@ impl ShardedIndex {
         }
         for (shard, messages) in by_shard {
             let mut index = self.shards[shard].write();
+            let ids = messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect::<Vec<_>>();
             for message in messages {
                 index.insert(message);
             }
+            drop(index);
+            let mut locations = self.locations.write();
+            for id in ids {
+                locations.insert(id, shard);
+            }
+            drop(locations);
             self.invalidate_shard(shard);
         }
     }

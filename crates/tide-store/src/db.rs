@@ -319,6 +319,7 @@ struct DbInner {
     folders: Arc<RwLock<HashMap<String, BTreeMap<String, Folder>>>>,
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
     blobs: Arc<BlobStore>,
+    stats_cache: Arc<RwLock<HashMap<String, (u64, AccountStats)>>>,
     apply: ApplyHandle,
     options: StoreOptions,
 }
@@ -561,6 +562,7 @@ impl Db {
             folders,
             blob_refs,
             blobs,
+            stats_cache: Arc::new(RwLock::new(HashMap::new())),
             apply,
             options,
         };
@@ -748,9 +750,8 @@ impl Db {
         let mut receipts = Vec::new();
         for (account_id, mut messages) in groups {
             while !messages.is_empty() {
-                let chunk = messages
-                    .drain(..messages.len().min(1000))
-                    .collect::<Vec<_>>();
+                let rest = messages.split_off(messages.len().min(1000));
+                let chunk = std::mem::replace(&mut messages, rest);
                 let mut records = Vec::with_capacity(chunk.len());
                 let mut decoded = Vec::with_capacity(chunk.len());
                 for message in chunk {
@@ -787,9 +788,8 @@ impl Db {
         let mut receipts = Vec::new();
         for (account_id, mut messages) in groups {
             while !messages.is_empty() {
-                let chunk = messages
-                    .drain(..messages.len().min(1000))
-                    .collect::<Vec<_>>();
+                let rest = messages.split_off(messages.len().min(1000));
+                let chunk = std::mem::replace(&mut messages, rest);
                 let mut records = Vec::new();
                 let mut decoded = Vec::new();
                 for message in chunk {
@@ -819,9 +819,8 @@ impl Db {
         let mut receipts = Vec::new();
         for (account_id, mut messages) in groups {
             while !messages.is_empty() {
-                let chunk = messages
-                    .drain(..messages.len().min(1000))
-                    .collect::<Vec<_>>();
+                let rest = messages.split_off(messages.len().min(1000));
+                let chunk = std::mem::replace(&mut messages, rest);
                 let mut records = Vec::with_capacity(chunk.len());
                 let mut decoded = Vec::with_capacity(chunk.len());
                 for message in chunk {
@@ -971,16 +970,23 @@ impl Db {
     }
 
     pub async fn ensure_default_folders(&self, account_id: &str) -> Result<(), StoreError> {
-        let existing = self
-            .state()
-            .folders
-            .read()
-            .get(account_id)
-            .cloned()
-            .unwrap_or_default();
-        let records = DEFAULT_FOLDERS
+        let missing = {
+            let state = self.state();
+            let folders = state.folders.read();
+            match folders.get(account_id) {
+                Some(existing) => DEFAULT_FOLDERS
+                    .iter()
+                    .filter(|(name, _)| !existing.contains_key(*name))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                None => DEFAULT_FOLDERS.to_vec(),
+            }
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let records = missing
             .iter()
-            .filter(|(name, _)| !existing.contains_key(*name))
             .map(|(name, role)| {
                 Record::new(
                     KIND_META,
@@ -991,9 +997,6 @@ impl Db {
                 )
             })
             .collect::<Vec<_>>();
-        if records.is_empty() {
-            return Ok(());
-        }
         self.append_batch(account_id, NewBatch::new(records))
             .await?;
         Ok(())
@@ -1119,6 +1122,12 @@ impl Db {
     pub fn account_stats(&self, account_id: &str) -> AccountStats {
         let inner = self.state();
         let index = &*inner.index;
+        let version = index.version();
+        if let Some((cached_version, stats)) = inner.stats_cache.read().get(account_id) {
+            if *cached_version == version {
+                return stats.clone();
+            }
+        }
         let mut total = 0u64;
         let mut unread = 0u64;
         let mut mailboxes: HashMap<String, MailboxStats> = HashMap::new();
@@ -1137,11 +1146,16 @@ impl Db {
                 mailbox.unread += 1;
             }
         });
-        AccountStats {
+        let stats = AccountStats {
             total,
             unread,
             mailboxes,
-        }
+        };
+        inner
+            .stats_cache
+            .write()
+            .insert(account_id.to_string(), (version, stats.clone()));
+        stats
     }
 
     pub fn sync_cursor(&self, account_id: &str) -> SyncCursor {

@@ -1008,15 +1008,11 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
 }
 
 fn resolve_mx(domain: &str) -> Result<Vec<String>, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
     let resolver = Resolver::builder_tokio()
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
-    let mut records = match runtime.block_on(resolver.mx_lookup(domain)) {
+    let mut records = match crate::runtime::shared().block_on(resolver.mx_lookup(domain)) {
         Ok(lookup) => lookup
             .answers()
             .iter()

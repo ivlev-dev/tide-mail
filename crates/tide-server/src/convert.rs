@@ -64,7 +64,7 @@ pub fn doc_meta_to_proto(meta: &tide_store::DocMeta) -> MessageMeta {
         date: meta.date,
         flags: meta.flags,
         size: meta.size,
-        snippet: String::new(),
+        snippet: meta.snippet.clone(),
     }
 }
 
