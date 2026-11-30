@@ -52,6 +52,7 @@ pub struct BufferedConn {
     buffer: Vec<u8>,
     eof: bool,
     keep_alive: bool,
+    cors_origin: String,
 }
 
 impl BufferedConn {
@@ -61,11 +62,20 @@ impl BufferedConn {
             buffer: Vec::new(),
             eof: false,
             keep_alive: false,
+            cors_origin: "*".to_string(),
         }
     }
 
     pub fn set_keep_alive(&mut self, keep_alive: bool) {
         self.keep_alive = keep_alive;
+    }
+
+    pub fn set_cors_origin(&mut self, origin: String) {
+        self.cors_origin = origin;
+    }
+
+    pub fn cors_origin(&self) -> &str {
+        &self.cors_origin
     }
 
     pub fn keep_alive(&self) -> bool {

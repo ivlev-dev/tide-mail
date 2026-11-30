@@ -43,7 +43,7 @@ pub async fn serve_http(app: Arc<App>, listener: TcpListener, use_tls: bool) {
                     } else {
                         Conn::plain(stream)
                     };
-                    if let Err(error) = handle_connection(app, conn).await {
+                    if let Err(error) = handle_connection(app, conn, peer).await {
                         eprintln!("http {peer}: {error}");
                     }
                 });
@@ -63,13 +63,52 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_connection(app: Arc<App>, conn: Conn) -> std::io::Result<()> {
+async fn handle_connection(
+    app: Arc<App>,
+    conn: Conn,
+    peer: std::net::SocketAddr,
+) -> std::io::Result<()> {
     let mut conn = BufferedConn::new(conn);
+    if app.security.enabled
+        && !app.security.rate_limiter.allow(
+            &format!("http:conn:{}", peer.ip()),
+            app.security.http_rpm,
+            std::time::Duration::from_secs(60),
+        )
+    {
+        send_error(&mut conn, 429, 429, "too many requests").await?;
+        return Ok(());
+    }
     loop {
         let Some(request) = read_request(&mut conn).await? else {
             return Ok(());
         };
-        if let Err(error) = route(&app, &mut conn, &request).await {
+        conn.set_cors_origin(
+            app.security
+                .cors
+                .origin_for(request.headers.get("origin").map(String::as_str)),
+        );
+        if request.method == "OPTIONS" {
+            send_response(&mut conn, 204, "text/plain", &[]).await?;
+            if !conn.keep_alive() {
+                return Ok(());
+            }
+            continue;
+        }
+        if app.security.enabled
+            && !app.security.rate_limiter.allow(
+                &format!("http:req:{}", peer.ip()),
+                app.security.http_rpm,
+                std::time::Duration::from_secs(60),
+            )
+        {
+            send_error(&mut conn, 429, 429, "too many requests").await?;
+            if !conn.keep_alive() {
+                return Ok(());
+            }
+            continue;
+        }
+        if let Err(error) = route(&app, &mut conn, &request, peer).await {
             send_error(&mut conn, error.status, error.code, &error.message).await?;
         }
         if !conn.keep_alive() {
@@ -206,7 +245,12 @@ impl From<AuthError> for ApiError {
     }
 }
 
-async fn route(app: &App, conn: &mut BufferedConn, request: &HttpRequest) -> Result<(), ApiError> {
+async fn route(
+    app: &App,
+    conn: &mut BufferedConn,
+    request: &HttpRequest,
+    peer: std::net::SocketAddr,
+) -> Result<(), ApiError> {
     if request.method == "GET" && matches!(request.path.as_str(), "/health" | "/ready") {
         let body = format!(
             "{{\"status\":\"ok\",\"messages\":{},\"accounts\":{}}}",
@@ -221,19 +265,56 @@ async fn route(app: &App, conn: &mut BufferedConn, request: &HttpRequest) -> Res
     if request.path == "/v1/auth/login" && request.method == "POST" {
         let auth = AuthRequest::decode(&request.body)
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
-        let account = app
-            .registry
-            .authenticate(&auth.account_id, &auth.password)?;
-        let token = app.registry.issue_token(&account.id);
-        let response = AuthResponse {
-            token,
-            refresh_token: None,
-            expires_at: crate::auth::now_millis() + app.registry.token_ttl_seconds() * 1000,
-            account: to_proto_account(&account),
-        };
-        return send_proto(conn, 200, response)
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()));
+        if !app
+            .security
+            .auth_guard
+            .is_allowed(peer.ip(), &auth.account_id)
+        {
+            if let Some(audit) = &app.security.audit {
+                audit.record(
+                    "auth.lockout",
+                    &format!("ip={} account={}", peer.ip(), auth.account_id),
+                );
+            }
+            return Err(ApiError::unauthorized(
+                "too many failed authentication attempts",
+            ));
+        }
+        match app.registry.authenticate(&auth.account_id, &auth.password) {
+            Ok(account) => {
+                app.security
+                    .auth_guard
+                    .record_success(peer.ip(), &auth.account_id);
+                let token = app.registry.issue_token(&account.id);
+                if let Some(audit) = &app.security.audit {
+                    audit.record(
+                        "auth.login",
+                        &format!("ip={} account={}", peer.ip(), account.id),
+                    );
+                }
+                let response = AuthResponse {
+                    token,
+                    refresh_token: None,
+                    expires_at: crate::auth::now_millis() + app.registry.token_ttl_seconds() * 1000,
+                    account: to_proto_account(&account),
+                };
+                return send_proto(conn, 200, response)
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()));
+            }
+            Err(error) => {
+                app.security
+                    .auth_guard
+                    .record_failure(peer.ip(), &auth.account_id);
+                if let Some(audit) = &app.security.audit {
+                    audit.record(
+                        "auth.failure",
+                        &format!("ip={} account={}", peer.ip(), auth.account_id),
+                    );
+                }
+                return Err(ApiError::from(error));
+            }
+        }
     }
 
     if request.path.starts_with("/v1/admin/") {
@@ -246,7 +327,19 @@ async fn route(app: &App, conn: &mut BufferedConn, request: &HttpRequest) -> Res
             .map(String::as_str)
             .unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+            if let Some(audit) = &app.security.audit {
+                audit.record(
+                    "admin.auth_failure",
+                    &format!("ip={} path={}", peer.ip(), request.path),
+                );
+            }
             return Err(ApiError::forbidden("invalid admin token"));
+        }
+        if let Some(audit) = &app.security.audit {
+            audit.record(
+                "admin.request",
+                &format!("ip={} path={}", peer.ip(), request.path),
+            );
         }
         return match request.path.as_str() {
             "/v1/admin/snapshot" => {
@@ -786,8 +879,9 @@ async fn send_attachment(
         "close"
     };
     let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nConnection: {connection}\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
-        data.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nConnection: {connection}\r\nAccess-Control-Allow-Origin: {}\r\n\r\n",
+        data.len(),
+        conn.cors_origin()
     );
     conn.write_all(headers.as_bytes()).await?;
     conn.write_all(data).await
@@ -871,8 +965,9 @@ async fn send_response(
         "close"
     };
     let headers = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Admin-Token\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-Admin-Token\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n",
+        body.len(),
+        conn.cors_origin()
     );
     conn.write_all(headers.as_bytes()).await?;
     if !body.is_empty() {

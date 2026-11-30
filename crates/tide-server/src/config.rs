@@ -73,6 +73,26 @@ pub struct ServerSettings {
     pub standby_retry_secs: u64,
     #[serde(default = "default_blob_gc_grace")]
     pub blob_gc_grace_secs: u64,
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+    #[serde(default = "default_true")]
+    pub rate_limit_enabled: bool,
+    #[serde(default = "default_http_rpm")]
+    pub http_requests_per_minute: u32,
+    #[serde(default = "default_smtp_cpm")]
+    pub smtp_connections_per_minute: u32,
+    #[serde(default = "default_smtp_commands_pm")]
+    pub smtp_commands_per_minute: u32,
+    #[serde(default = "default_sync_fpm")]
+    pub sync_frames_per_minute: u32,
+    #[serde(default = "default_auth_failures")]
+    pub auth_failures_before_lockout: u32,
+    #[serde(default = "default_auth_lockout")]
+    pub auth_lockout_seconds: u64,
+    #[serde(default = "default_true")]
+    pub audit_log_enabled: bool,
+    #[serde(default)]
+    pub audit_log_path: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -85,6 +105,30 @@ fn default_standby_retry() -> u64 {
 
 fn default_blob_gc_grace() -> u64 {
     3600
+}
+
+fn default_http_rpm() -> u32 {
+    1200
+}
+
+fn default_smtp_cpm() -> u32 {
+    120
+}
+
+fn default_smtp_commands_pm() -> u32 {
+    2400
+}
+
+fn default_sync_fpm() -> u32 {
+    12000
+}
+
+fn default_auth_failures() -> u32 {
+    5
+}
+
+fn default_auth_lockout() -> u64 {
+    300
 }
 
 fn default_snapshot_interval() -> u64 {
@@ -125,6 +169,16 @@ impl Default for ServerSettings {
             standby: false,
             standby_retry_secs: default_standby_retry(),
             blob_gc_grace_secs: default_blob_gc_grace(),
+            cors_allowed_origins: Vec::new(),
+            rate_limit_enabled: true,
+            http_requests_per_minute: default_http_rpm(),
+            smtp_connections_per_minute: default_smtp_cpm(),
+            smtp_commands_per_minute: default_smtp_commands_pm(),
+            sync_frames_per_minute: default_sync_fpm(),
+            auth_failures_before_lockout: default_auth_failures(),
+            auth_lockout_seconds: default_auth_lockout(),
+            audit_log_enabled: true,
+            audit_log_path: None,
         }
     }
 }

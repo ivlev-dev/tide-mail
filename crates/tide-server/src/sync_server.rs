@@ -265,7 +265,9 @@ pub async fn serve_sync(app: Arc<App>, listener: TcpListener, use_tls: bool) {
                 let app = Arc::clone(&app);
                 let backend = Arc::clone(&backend);
                 monoio::spawn(async move {
-                    if let Err(error) = handle_connection(app, backend, stream, use_tls).await {
+                    if let Err(error) =
+                        handle_connection(app, backend, stream, use_tls, peer.ip()).await
+                    {
                         eprintln!("sync {peer}: {error}");
                     }
                 });
@@ -283,7 +285,17 @@ async fn handle_connection(
     backend: Arc<StoreSyncBackend>,
     stream: TcpStream,
     use_tls: bool,
+    peer: std::net::IpAddr,
 ) -> std::io::Result<()> {
+    if app.security.enabled
+        && !app.security.rate_limiter.allow(
+            &format!("sync:conn:{peer}"),
+            app.security.sync_fpm,
+            std::time::Duration::from_secs(60),
+        )
+    {
+        return Ok(());
+    }
     let conn = if use_tls {
         let Some(acceptor) = app.tls.as_ref() else {
             return Err(std::io::Error::other("TLS is not configured"));
@@ -301,6 +313,15 @@ async fn handle_connection(
     let auth: Arc<dyn AuthProvider> = app.registry.clone();
     let mut session = ServerSession::new(backend, auth, app.config.server.hostname.clone());
     loop {
+        if app.security.enabled
+            && !app.security.rate_limiter.allow(
+                &format!("sync:frame:{peer}"),
+                app.security.sync_fpm,
+                std::time::Duration::from_secs(60),
+            )
+        {
+            return Ok(());
+        }
         let Some(frame) = read_frame(&mut conn).await? else {
             return Ok(());
         };

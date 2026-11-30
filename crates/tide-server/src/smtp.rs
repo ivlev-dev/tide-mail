@@ -49,6 +49,15 @@ async fn handle_connection(
     lmtp: bool,
     peer: IpAddr,
 ) -> std::io::Result<()> {
+    if app.security.enabled
+        && !app.security.rate_limiter.allow(
+            &format!("smtp:conn:{peer}"),
+            app.security.smtp_cpm,
+            std::time::Duration::from_secs(60),
+        )
+    {
+        return Ok(());
+    }
     let conn = if implicit_tls {
         let Some(acceptor) = app.tls.as_ref() else {
             return Ok(());
@@ -86,6 +95,17 @@ async fn handle_connection(
         let Some(line) = conn.read_line(64 * 1024).await? else {
             return Ok(());
         };
+        if app.security.enabled
+            && !app.security.rate_limiter.allow(
+                &format!("smtp:cmd:{peer}"),
+                app.security.smtp_commands_pm,
+                std::time::Duration::from_secs(60),
+            )
+        {
+            let reply = tide_smtp::Reply::new(421, "4.7.0 Too many commands");
+            conn.write_all(&reply.to_wire()).await?;
+            return Ok(());
+        }
         let mut actions = VecDeque::from(session.feed_line(&line));
         while let Some(action) = actions.pop_front() {
             match action {
@@ -109,9 +129,37 @@ async fn handle_connection(
                 Action::AuthComplete {
                     username, secret, ..
                 } => {
-                    let reply = match app.registry.authenticate(&username, &secret) {
-                        Ok(account) => session.auth_success(account.email),
-                        Err(_) => session.auth_failure(),
+                    let reply = if !app.security.auth_guard.is_allowed(peer, &username) {
+                        if let Some(audit) = &app.security.audit {
+                            audit.record(
+                                "smtp.auth.lockout",
+                                &format!("ip={peer} account={username}"),
+                            );
+                        }
+                        session.auth_failure()
+                    } else {
+                        match app.registry.authenticate(&username, &secret) {
+                            Ok(account) => {
+                                app.security.auth_guard.record_success(peer, &username);
+                                if let Some(audit) = &app.security.audit {
+                                    audit.record(
+                                        "smtp.auth.success",
+                                        &format!("ip={peer} account={username}"),
+                                    );
+                                }
+                                session.auth_success(account.email)
+                            }
+                            Err(_) => {
+                                app.security.auth_guard.record_failure(peer, &username);
+                                if let Some(audit) = &app.security.audit {
+                                    audit.record(
+                                        "smtp.auth.failure",
+                                        &format!("ip={peer} account={username}"),
+                                    );
+                                }
+                                session.auth_failure()
+                            }
+                        }
                     };
                     conn.write_all(&reply.to_wire()).await?;
                 }

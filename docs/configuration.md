@@ -30,6 +30,16 @@
 | `dane` | bool | проверять DANE TLSA |
 | `snapshot_interval_secs` | u64 | автоснапшоты (0 = выключить) |
 | `admin_token` | string? | доступ к `/v1/admin/*` |
+| `cors_allowed_origins` | string[] | разрешённые Origin для CORS (пусто = `*`) |
+| `rate_limit_enabled` | bool | включить rate limit |
+| `http_requests_per_minute` | u32 | лимит HTTP-запросов на IP |
+| `smtp_connections_per_minute` | u32 | лимит SMTP-соединений на IP |
+| `smtp_commands_per_minute` | u32 | лимит SMTP-команд на IP |
+| `sync_frames_per_minute` | u32 | лимит sync-кадров на IP |
+| `auth_failures_before_lockout` | u32 | неудачных AUTH до блокировки |
+| `auth_lockout_seconds` | u64 | длительность блокировки AUTH |
+| `audit_log_enabled` | bool | запись audit log |
+| `audit_log_path` | path? | файл audit log |
 
 ## `[tls]`
 

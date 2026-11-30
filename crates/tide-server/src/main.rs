@@ -10,6 +10,7 @@ mod net;
 mod outbound;
 mod reporting;
 mod scan_queue;
+mod security;
 mod smtp;
 mod sync_server;
 mod tls;
@@ -189,6 +190,7 @@ fn main() {
     } else {
         None
     };
+    let security = security::SecurityState::new(&config.server);
     let app = App::new(
         config.clone(),
         db,
@@ -200,6 +202,7 @@ fn main() {
         antivirus,
         scan_queue,
         reports,
+        security,
     );
 
     println!(

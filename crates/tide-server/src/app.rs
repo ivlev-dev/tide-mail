@@ -10,6 +10,7 @@ use crate::config::Config;
 use crate::outbound::OutboundQueue;
 use crate::reporting::Reports;
 use crate::scan_queue::ScanQueue;
+use crate::security::SecurityState;
 use crate::virus_scan::VirusScanner;
 
 pub struct App {
@@ -23,6 +24,7 @@ pub struct App {
     pub antivirus: Option<Arc<VirusScanner>>,
     pub scan_queue: Option<Arc<ScanQueue>>,
     pub reports: Option<Arc<Reports>>,
+    pub security: Arc<SecurityState>,
 }
 
 impl App {
@@ -38,6 +40,7 @@ impl App {
         antivirus: Option<Arc<VirusScanner>>,
         scan_queue: Option<Arc<ScanQueue>>,
         reports: Option<Arc<Reports>>,
+        security: Arc<SecurityState>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -50,6 +53,7 @@ impl App {
             antivirus,
             scan_queue,
             reports,
+            security,
         })
     }
 }

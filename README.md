@@ -210,7 +210,7 @@ E2E-тест (`crates/tide-server/tests/e2e.rs`) поднимает сервер
 
 - Векторный семантический поиск и эмбеддинги (секция в формате зарезервирована).
 - ACL на уровне папок и JMAP-совместимый шлюз.
-- Rate limit, audit log, virus-scan hook и шардирование postings.
+- (закрыто) Rate limit, audit log, virus-scan hook и шардирование postings.
 
 ## Лицензия
 

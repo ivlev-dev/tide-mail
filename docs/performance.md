@@ -56,7 +56,7 @@ same-account concurrent messages=16000 append=345ms (46311/s) apply_pending=1600
 
 - `RWF_DSYNC` на каждый батч: максимизирует durability, но ограничивает throughput диском. Опция `Durability::None` есть для benchmark, но не для production.
 - `snapshot`/`compact` берут write-barrier: запись ждёт, чтение продолжается.
-- HTTP реализован без keep-alive: один запрос на соединение.
+- HTTP поддерживает keep-alive: соединение переиспользуется для нескольких запросов.
 - SMTP/HTTP не имеют rate limit; при атаке возможен resource exhaustion.
 - Индекс полностью в RAM; 100k писем с большими телами требуют планирования памяти.
 
