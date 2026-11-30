@@ -215,8 +215,14 @@ enum ApplyCommand {
 }
 
 struct ApplyHandle {
-    tx: Sender<ApplyCommand>,
-    join: parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>,
+    txs: Vec<Sender<ApplyCommand>>,
+    joins: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl ApplyHandle {
+    fn sender(&self, lane_id: u16) -> &Sender<ApplyCommand> {
+        &self.txs[lane_id as usize % self.txs.len()]
+    }
 }
 
 impl ApplyHandle {
@@ -230,7 +236,7 @@ impl ApplyHandle {
         decoded_messages: Vec<Option<Message>>,
     ) -> Result<(), StoreError> {
         let (reply, receiver) = futures_channel::oneshot::channel();
-        self.tx
+        self.sender(lane_id)
             .send(ApplyCommand::Job(ApplyJob {
                 lane_id,
                 seq,
@@ -257,7 +263,7 @@ impl ApplyHandle {
     ) -> Result<(), StoreError> {
         let (reply, receiver) = futures_channel::oneshot::channel();
         drop(receiver);
-        self.tx
+        self.sender(lane_id)
             .send(ApplyCommand::Job(ApplyJob {
                 lane_id,
                 seq,
@@ -273,20 +279,28 @@ impl ApplyHandle {
 
 impl ApplyHandle {
     async fn barrier(&self) -> Result<(), StoreError> {
-        let (reply, receiver) = futures_channel::oneshot::channel();
-        self.tx
-            .send(ApplyCommand::Barrier(reply))
-            .map_err(|_| StoreError::Internal("apply worker stopped".into()))?;
-        receiver
-            .await
-            .map_err(|_| StoreError::Internal("apply worker stopped".into()))
+        let mut receivers = Vec::with_capacity(self.txs.len());
+        for tx in &self.txs {
+            let (reply, receiver) = futures_channel::oneshot::channel();
+            tx.send(ApplyCommand::Barrier(reply))
+                .map_err(|_| StoreError::Internal("apply worker stopped".into()))?;
+            receivers.push(receiver);
+        }
+        for receiver in receivers {
+            receiver
+                .await
+                .map_err(|_| StoreError::Internal("apply worker stopped".into()))?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for ApplyHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(ApplyCommand::Shutdown);
-        if let Some(join) = self.join.lock().take() {
+        for tx in &self.txs {
+            let _ = tx.send(ApplyCommand::Shutdown);
+        }
+        for join in self.joins.lock().drain(..) {
             let _ = join.join();
         }
     }
@@ -756,6 +770,38 @@ impl Db {
         messages: Vec<Message>,
     ) -> Result<Vec<Receipt>, StoreError> {
         futures::executor::block_on(self.append_messages(messages))
+    }
+
+    pub async fn append_messages_with_blobs(
+        &self,
+        messages: Vec<Message>,
+    ) -> Result<Vec<Receipt>, StoreError> {
+        let mut groups: HashMap<String, Vec<Message>> = HashMap::new();
+        for message in messages {
+            message.validate()?;
+            groups
+                .entry(message.account_id.clone())
+                .or_default()
+                .push(message);
+        }
+        let mut receipts = Vec::new();
+        for (account_id, mut messages) in groups {
+            while !messages.is_empty() {
+                let chunk = messages
+                    .drain(..messages.len().min(1000))
+                    .collect::<Vec<_>>();
+                let mut records = Vec::new();
+                let mut decoded = Vec::new();
+                for message in chunk {
+                    let (batch, mut messages, _) = self.prepare_blobbed(message)?;
+                    records.extend(batch.records);
+                    decoded.append(&mut messages);
+                }
+                let batch = NewBatch::new(records);
+                receipts.push(self.append_prepared(&account_id, batch, decoded).await?);
+            }
+        }
+        Ok(receipts)
     }
 
     pub async fn append_messages_fast(
@@ -1336,6 +1382,7 @@ impl Db {
         }
         let new_db = Db::open(&temp, old.options.clone())?;
         let ids = old.index.ids();
+        let mut pending = Vec::new();
         for id in ids {
             if let Some(mut message) = self.get_message(&id)? {
                 for index in 0..message.attachments.len() {
@@ -1345,8 +1392,16 @@ impl Db {
                         }
                     }
                 }
-                new_db.append_message_with_blobs(message).await?;
+                pending.push(message);
+                if pending.len() >= 100 {
+                    new_db
+                        .append_messages_with_blobs(std::mem::take(&mut pending))
+                        .await?;
+                }
             }
+        }
+        if !pending.is_empty() {
+            new_db.append_messages_with_blobs(pending).await?;
         }
         let folders = old.folders.read().clone();
         for (account_id, account_folders) in folders {
@@ -1413,14 +1468,25 @@ impl Db {
 }
 
 fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {
-    let (tx, rx) = unbounded();
-    let join = std::thread::Builder::new()
-        .name("tide-index-apply".into())
-        .spawn(move || run_apply_worker(context, next_seqs, rx))
-        .expect("apply worker");
+    let workers = std::thread::available_parallelism()
+        .map(|value| value.get().clamp(1, 4))
+        .unwrap_or(1);
+    let mut txs = Vec::with_capacity(workers);
+    let mut joins = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let (tx, rx) = unbounded();
+        let context = context.clone();
+        let next_seqs = next_seqs.clone();
+        let join = std::thread::Builder::new()
+            .name(format!("tide-index-apply-{index}"))
+            .spawn(move || run_apply_worker(context, next_seqs, rx))
+            .expect("apply worker");
+        txs.push(tx);
+        joins.push(join);
+    }
     ApplyHandle {
-        tx,
-        join: parking_lot::Mutex::new(Some(join)),
+        txs,
+        joins: parking_lot::Mutex::new(joins),
     }
 }
 
@@ -1583,7 +1649,7 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
 
 fn load_snapshot(batches: &[DecodedBatch]) -> Result<Option<Snapshot>, StoreError> {
     let mut manifests: BTreeMap<u64, SnapshotManifest> = BTreeMap::new();
-    let mut chunks: BTreeMap<u64, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
+    let mut chunks: BTreeMap<u64, BTreeMap<u32, &[u8]>> = BTreeMap::new();
     for batch in batches {
         for record in &batch.records {
             if record.kind != KIND_META {
@@ -1607,7 +1673,7 @@ fn load_snapshot(batches: &[DecodedBatch]) -> Result<Option<Snapshot>, StoreErro
                         chunks
                             .entry(id)
                             .or_default()
-                            .insert(index, record.payload.clone());
+                            .insert(index, record.payload.as_slice());
                     }
                 }
             }

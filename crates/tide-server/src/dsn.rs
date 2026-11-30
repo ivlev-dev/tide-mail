@@ -306,6 +306,7 @@ mod tests {
             final_log_id: None,
             will_retry_until: None,
             last_local_ip: None,
+            attempts: 0,
         }
     }
 

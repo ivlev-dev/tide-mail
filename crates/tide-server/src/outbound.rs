@@ -1,8 +1,11 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, unbounded};
 use hickory_resolver::Resolver;
@@ -53,6 +56,84 @@ pub struct OutboundJob {
     pub will_retry_until: Option<i64>,
     #[serde(default)]
     pub last_local_ip: Option<String>,
+    #[serde(default)]
+    pub attempts: u32,
+}
+
+struct ScheduledJob {
+    at: Instant,
+    seq: u64,
+    job: OutboundJob,
+}
+
+impl PartialEq for ScheduledJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledJob {}
+
+impl PartialOrd for ScheduledJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .at
+            .cmp(&self.at)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+#[derive(Clone)]
+struct DelayScheduler {
+    tx: Sender<(Instant, OutboundJob)>,
+}
+
+impl DelayScheduler {
+    fn start(outbound: Sender<OutboundJob>) -> Self {
+        let (tx, rx) = unbounded::<(Instant, OutboundJob)>();
+        let counter = Arc::new(AtomicU64::new(0));
+        std::thread::Builder::new()
+            .name("tide-outbound-delay".into())
+            .spawn(move || {
+                let mut heap = BinaryHeap::new();
+                loop {
+                    let timeout = heap
+                        .peek()
+                        .map(|item: &ScheduledJob| {
+                            item.at.saturating_duration_since(Instant::now())
+                        })
+                        .unwrap_or(Duration::from_secs(60));
+                    match rx.recv_timeout(timeout) {
+                        Ok((at, job)) => {
+                            let seq = counter.fetch_add(1, AtomicOrdering::Relaxed);
+                            heap.push(ScheduledJob { at, seq, job });
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            let now = Instant::now();
+                            while heap.peek().is_some_and(|item| item.at <= now) {
+                                if let Some(item) = heap.pop() {
+                                    let _ = outbound.send(item.job);
+                                }
+                            }
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("outbound delay worker");
+        Self { tx }
+    }
+
+    fn schedule(&self, job: OutboundJob, delay: Duration) {
+        let at = Instant::now() + delay;
+        let _ = self.tx.send((at, job));
+    }
 }
 
 #[derive(Clone)]
@@ -79,6 +160,7 @@ impl OutboundQueue {
         let (tx, rx) = unbounded::<OutboundJob>();
         let workdir = dir.clone();
         let policy = Arc::clone(&mta_sts);
+        let delays = DelayScheduler::start(tx.clone());
         let mut initial = Vec::new();
         for entry in fs::read_dir(&workdir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -103,6 +185,7 @@ impl OutboundQueue {
             let reports = reports.clone();
             let authenticator = authenticator.clone();
             let workdir = workdir.clone();
+            let delays = delays.clone();
             std::thread::Builder::new()
                 .name(format!("tide-outbound-{index}"))
                 .spawn(move || {
@@ -118,6 +201,7 @@ impl OutboundQueue {
                             dane,
                             reports.as_ref(),
                             authenticator.as_ref(),
+                            &delays,
                             &job,
                         );
                     }
@@ -158,6 +242,7 @@ impl OutboundQueue {
             final_log_id: None,
             will_retry_until: None,
             last_local_ip: None,
+            attempts: 0,
         }
     }
 }
@@ -230,20 +315,16 @@ fn deliver_with_retry(
     dane: bool,
     reports: Option<&Arc<Reports>>,
     authenticator: Option<&Arc<MessageAuthenticator>>,
+    delays: &DelayScheduler,
     job: &OutboundJob,
 ) {
     let now = now_secs();
     if let Some(release) = release_at(job) {
         if now < release {
-            let job = job.clone();
-            let sender = sender.clone();
-            let dir = dir.to_path_buf();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs((release - now).max(1) as u64));
-                if let Some(job) = write_job(&dir, job) {
-                    let _ = sender.send(job);
-                }
-            });
+            delays.schedule(
+                job.clone(),
+                Duration::from_secs((release - now).max(1) as u64),
+            );
             return;
         }
     }
@@ -277,114 +358,105 @@ fn deliver_with_retry(
         }),
         None => job.raw.clone(),
     };
-    let mut delay = Duration::from_secs(1);
-    let mut last_error = String::new();
-    let mut last_host = None;
-    let mut last_local_ip = None;
-    let mut delayed_sent = false;
-    for attempt in 1..=3 {
-        if let Some(deadline) = deliver_deadline(job) {
-            if now_secs() >= deadline {
-                if deliver_by_mode(job) == 'R' {
-                    fail_permanently(
-                        hostname,
-                        dsn_enabled,
-                        dir,
-                        sender,
-                        job,
-                        "delivery time expired",
-                        "5.4.7",
-                        true,
-                    );
-                    return;
-                }
-                if !delayed_sent
-                    && dsn_enabled
-                    && !job.dsn
-                    && !job.from.is_empty()
-                    && !crate::dsn::is_auto_submitted(&job.raw)
-                {
-                    let mut delayed_job = job.clone();
-                    delayed_job.last_attempt_at = Some(now_secs());
-                    delayed_job.final_log_id = Some(delayed_job.id.clone());
-                    delayed_job.will_retry_until = deliver_deadline(job);
-                    send_dsn(
-                        dir,
-                        sender,
-                        &delayed_job,
-                        crate::dsn::build_delayed_dsn(&delayed_job, hostname),
-                    );
-                    delayed_sent = true;
-                }
-            }
-        }
-        match deliver_once(hostname, tls, policy, dane, reports, job, &raw) {
-            Ok(host) => {
-                eprintln!("outbound {} -> {}: delivered", job.from, job.to);
-                let mut delivered_job = job.clone();
-                delivered_job.remote_mta = Some(host);
-                delivered_job.last_attempt_at = Some(now_secs());
-                delivered_job.final_log_id = Some(delivered_job.id.clone());
-                let wants_success = job
-                    .notify
-                    .as_deref()
-                    .is_some_and(|notify| notify.split(',').any(|value| value == "SUCCESS"));
-                if wants_success
-                    && dsn_enabled
-                    && !job.dsn
-                    && !job.from.is_empty()
-                    && !crate::dsn::is_auto_submitted(&job.raw)
-                {
-                    send_dsn(
-                        dir,
-                        sender,
-                        &delivered_job,
-                        crate::dsn::build_success_dsn(&delivered_job, hostname),
-                    );
-                }
-                let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
+    let attempt = job.attempts.saturating_add(1);
+    if let Some(deadline) = deliver_deadline(job) {
+        if now_secs() >= deadline {
+            if deliver_by_mode(job) == 'R' {
+                fail_permanently(
+                    hostname,
+                    dsn_enabled,
+                    dir,
+                    sender,
+                    job,
+                    "delivery time expired",
+                    "5.4.7",
+                    true,
+                );
                 return;
             }
-            Err(failure) => {
-                eprintln!(
-                    "outbound {} -> {} attempt {attempt}: {}",
-                    job.from, job.to, failure.message
+            if dsn_enabled
+                && !job.dsn
+                && !job.from.is_empty()
+                && !crate::dsn::is_auto_submitted(&job.raw)
+            {
+                let mut delayed_job = job.clone();
+                delayed_job.last_attempt_at = Some(now_secs());
+                delayed_job.final_log_id = Some(delayed_job.id.clone());
+                delayed_job.will_retry_until = deliver_deadline(job);
+                send_dsn(
+                    dir,
+                    sender,
+                    &delayed_job,
+                    crate::dsn::build_delayed_dsn(&delayed_job, hostname),
                 );
-                last_host = Some(failure.host);
-                last_local_ip = Some(failure.local_ip);
-                last_error = failure.message;
-                if attempt < 3 {
-                    std::thread::sleep(delay);
-                    delay = delay.saturating_mul(3);
-                }
             }
         }
     }
-    eprintln!(
-        "outbound {} -> {}: giving up, job kept at {}",
-        job.from,
-        job.to,
-        dir.join(format!("{}.bin", job.id)).display()
-    );
-    let mut failed_job = job.clone();
-    failed_job.remote_mta = last_host;
-    failed_job.last_local_ip = last_local_ip;
-    failed_job.last_attempt_at = Some(now_secs());
-    failed_job.final_log_id = Some(failed_job.id.clone());
-    failed_job.will_retry_until = deliver_deadline(job);
-    if let Some(reports) = reports {
-        record_tls_failure(reports, &failed_job, &last_error);
+    match deliver_once(hostname, tls, policy, dane, reports, job, &raw) {
+        Ok(host) => {
+            eprintln!("outbound {} -> {}: delivered", job.from, job.to);
+            let mut delivered_job = job.clone();
+            delivered_job.remote_mta = Some(host);
+            delivered_job.last_attempt_at = Some(now_secs());
+            delivered_job.final_log_id = Some(delivered_job.id.clone());
+            let wants_success = job
+                .notify
+                .as_deref()
+                .is_some_and(|notify| notify.split(',').any(|value| value == "SUCCESS"));
+            if wants_success
+                && dsn_enabled
+                && !job.dsn
+                && !job.from.is_empty()
+                && !crate::dsn::is_auto_submitted(&job.raw)
+            {
+                send_dsn(
+                    dir,
+                    sender,
+                    &delivered_job,
+                    crate::dsn::build_success_dsn(&delivered_job, hostname),
+                );
+            }
+            let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
+        }
+        Err(failure) => {
+            eprintln!(
+                "outbound {} -> {} attempt {attempt}: {}",
+                job.from, job.to, failure.message
+            );
+            if attempt < 3 {
+                let mut retry = job.clone();
+                retry.attempts = attempt;
+                retry.remote_mta = Some(failure.host);
+                retry.last_local_ip = Some(failure.local_ip);
+                retry.last_attempt_at = Some(now_secs());
+                retry.final_log_id = Some(retry.id.clone());
+                retry.will_retry_until = deliver_deadline(job);
+                let delay = if attempt < 2 { 1 } else { 3 };
+                delays.schedule(retry, Duration::from_secs(delay));
+                return;
+            }
+            let mut failed_job = job.clone();
+            failed_job.attempts = attempt;
+            failed_job.remote_mta = Some(failure.host);
+            failed_job.last_local_ip = Some(failure.local_ip);
+            failed_job.last_attempt_at = Some(now_secs());
+            failed_job.final_log_id = Some(failed_job.id.clone());
+            failed_job.will_retry_until = deliver_deadline(job);
+            if let Some(reports) = reports {
+                record_tls_failure(reports, &failed_job, &failure.message);
+            }
+            fail_permanently(
+                hostname,
+                dsn_enabled,
+                dir,
+                sender,
+                &failed_job,
+                "delivery attempt failed",
+                "5.0.0",
+                false,
+            );
+        }
     }
-    fail_permanently(
-        hostname,
-        dsn_enabled,
-        dir,
-        sender,
-        &failed_job,
-        "delivery attempt failed",
-        "5.0.0",
-        false,
-    );
 }
 
 fn send_dsn(dir: &Path, sender: &Sender<OutboundJob>, job: &OutboundJob, raw: Vec<u8>) {
@@ -408,6 +480,7 @@ fn send_dsn(dir: &Path, sender: &Sender<OutboundJob>, job: &OutboundJob, raw: Ve
         final_log_id: job.final_log_id.clone(),
         will_retry_until: job.will_retry_until,
         last_local_ip: job.last_local_ip.clone(),
+        attempts: 0,
     };
     if let Some(dsn_job) = write_job(dir, dsn_job) {
         let _ = sender.send(dsn_job);
@@ -529,6 +602,7 @@ fn fail_permanently(
             final_log_id: job.final_log_id.clone(),
             will_retry_until: job.will_retry_until,
             last_local_ip: job.last_local_ip.clone(),
+            attempts: 0,
         };
         if let Some(dsn_job) = write_job(dir, dsn_job) {
             let _ = sender.send(dsn_job);
@@ -1004,6 +1078,7 @@ mod tests {
             final_log_id: None,
             will_retry_until: None,
             last_local_ip: None,
+            attempts: 0,
         }
     }
 
@@ -1024,6 +1099,23 @@ mod tests {
         job.deliver_by = Some("".into());
         assert_eq!(release_at(&job), None);
         assert_eq!(deliver_deadline(&job), None);
+    }
+
+    #[test]
+    fn orders_scheduled_jobs_by_time() {
+        let now = Instant::now();
+        let mut heap = BinaryHeap::new();
+        heap.push(ScheduledJob {
+            at: now + Duration::from_secs(2),
+            seq: 1,
+            job: job(),
+        });
+        heap.push(ScheduledJob {
+            at: now + Duration::from_secs(1),
+            seq: 2,
+            job: job(),
+        });
+        assert_eq!(heap.pop().unwrap().seq, 2);
     }
 
     #[test]
