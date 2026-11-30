@@ -30,7 +30,9 @@
 | `dane` | bool | проверять DANE TLSA |
 | `snapshot_interval_secs` | u64 | автоснапшоты (0 = выключить) |
 | `admin_token` | string? | доступ к `/v1/admin/*` |
-| `cors_allowed_origins` | string[] | разрешённые Origin для CORS (пусто = `*`) |
+| `cors_allowed_origins` | string[] | разрешённые Origin для CORS |
+| `cors_allow_any` | bool | разрешить `Access-Control-Allow-Origin: *` |
+| `admin_token_env` | string? | имя env-переменной с admin token |
 | `rate_limit_enabled` | bool | включить rate limit |
 | `http_requests_per_minute` | u32 | лимит HTTP-запросов на IP |
 | `smtp_connections_per_minute` | u32 | лимит SMTP-соединений на IP |

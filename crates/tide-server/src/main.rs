@@ -33,13 +33,22 @@ fn main() {
         .skip(1)
         .find(|argument| !argument.starts_with('-'))
         .unwrap_or_else(|| "tide.toml".to_string());
-    let config = match Config::load_or_create(&config_path) {
+    let mut config = match Config::load_or_create(&config_path) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(1);
         }
     };
+    if config.server.admin_token.is_none() {
+        if let Some(name) = config.server.admin_token_env.clone() {
+            if let Ok(value) = std::env::var(&name) {
+                if !value.is_empty() {
+                    config.server.admin_token = Some(value);
+                }
+            }
+        }
+    }
     let store_options = {
         let options = StoreOptions::default()
             .with_data_lanes(config.server.data_lanes)

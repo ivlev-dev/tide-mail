@@ -650,7 +650,9 @@ fn deliver_host(
         .iter()
         .any(|line| line.eq_ignore_ascii_case("STARTTLS"));
     let records = if dane {
-        crate::tls_policy::lookup_dane(host).unwrap_or_default()
+        crate::tls_policy::lookup_dane(host).map_err(|error| {
+            DeliverFailure::new(host, &local_ip, format!("DANE lookup failed: {error}"))
+        })?
     } else {
         Vec::new()
     };

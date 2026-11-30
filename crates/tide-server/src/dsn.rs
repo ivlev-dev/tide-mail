@@ -8,22 +8,7 @@ pub fn is_dsn(raw: &[u8]) -> bool {
 }
 
 pub fn is_auto_submitted(raw: &[u8]) -> bool {
-    let headers_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
-        .unwrap_or(raw.len());
-    let headers = String::from_utf8_lossy(&raw[..headers_end]);
-    for line in headers.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("auto-submitted") {
-            let value = value.trim();
-            return !value.eq_ignore_ascii_case("no");
-        }
-    }
-    false
+    tide_core::auto_submitted(raw).is_some_and(|value| !value.eq_ignore_ascii_case("no"))
 }
 
 #[allow(dead_code)]

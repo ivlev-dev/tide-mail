@@ -231,9 +231,19 @@ pub fn lookup_dane(host: &str) -> Result<Vec<DaneRecord>, String> {
         .map_err(|error| error.to_string())?
         .build()
         .map_err(|error| error.to_string())?;
-    let lookup = runtime
-        .block_on(resolver.lookup(host, RecordType::TLSA))
-        .map_err(|error| error.to_string())?;
+    let lookup = match runtime.block_on(resolver.lookup(host, RecordType::TLSA)) {
+        Ok(lookup) => lookup,
+        Err(error)
+            if error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("no records")
+                || error.to_string().to_ascii_lowercase().contains("nxdomain") =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     Ok(lookup
         .answers()
         .iter()

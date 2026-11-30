@@ -11,16 +11,24 @@ use parking_lot::Mutex;
 #[derive(Debug, Clone)]
 pub struct CorsPolicy {
     allowed_origins: Vec<String>,
+    allow_any: bool,
 }
 
 impl CorsPolicy {
-    pub fn new(allowed_origins: Vec<String>) -> Self {
-        Self { allowed_origins }
+    pub fn new(allowed_origins: Vec<String>, allow_any: bool) -> Self {
+        Self {
+            allowed_origins,
+            allow_any,
+        }
     }
 
     pub fn origin_for(&self, request_origin: Option<&str>) -> String {
         if self.allowed_origins.is_empty() {
-            return "*".to_string();
+            return if self.allow_any {
+                "*".to_string()
+            } else {
+                "null".to_string()
+            };
         }
         let Some(origin) = request_origin else {
             return "null".to_string();
@@ -196,7 +204,7 @@ impl SecurityState {
                 config.auth_failures_before_lockout,
                 config.auth_lockout_seconds,
             )),
-            cors: CorsPolicy::new(config.cors_allowed_origins.clone()),
+            cors: CorsPolicy::new(config.cors_allowed_origins.clone(), config.cors_allow_any),
             audit,
             enabled: config.rate_limit_enabled,
             http_rpm: config.http_requests_per_minute,

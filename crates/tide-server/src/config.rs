@@ -75,6 +75,10 @@ pub struct ServerSettings {
     pub blob_gc_grace_secs: u64,
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    #[serde(default)]
+    pub cors_allow_any: bool,
+    #[serde(default)]
+    pub admin_token_env: Option<String>,
     #[serde(default = "default_true")]
     pub rate_limit_enabled: bool,
     #[serde(default = "default_http_rpm")]
@@ -170,6 +174,8 @@ impl Default for ServerSettings {
             standby_retry_secs: default_standby_retry(),
             blob_gc_grace_secs: default_blob_gc_grace(),
             cors_allowed_origins: Vec::new(),
+            cors_allow_any: false,
+            admin_token_env: None,
             rate_limit_enabled: true,
             http_requests_per_minute: default_http_rpm(),
             smtp_connections_per_minute: default_smtp_cpm(),

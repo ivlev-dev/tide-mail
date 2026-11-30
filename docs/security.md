@@ -55,14 +55,14 @@
 | Rate limit на SMTP/HTTP/API/sync | высокий | реализовано (token bucket по IP) |
 | Блокировка после серии неудачных AUTH | средний | реализовано (per IP+account) |
 | Bearer-токены только в памяти и не ротируются | средний | by design MVP |
-| CORS настраивается через `cors_allowed_origins` | низкий/средний | по умолчанию `*`, для production задать список |
+| CORS по умолчанию закрыт | низкий/средний | задать `cors_allowed_origins` или `cors_allow_any` |
 | `http_tls` по умолчанию false | высокий в production | включить или reverse proxy |
 | Нет шифрования БД at rest | средний | LUKS/ФС-шифрование |
-| DANE fail-open при DNS-ошибке | средний | задокументировано |
+| DANE fail-closed при DNS-ошибке | средний | реализовано (ошибка TLSA прекращает доставку) |
 | External spam command — доверенный ввод | средний | только admin-конфиг |
 | Нет карантина заражённых писем | низкий | ClamAV/external scan до сохранения |
 | DSN не имеет rate limit | низкий | мониторить |
-| Admin token хранится в конфиге открытым текстом | средний | secrets manager/права 0600 |
+| Admin token из env | средний | `admin_token_env`, права 0600 на конфиг |
 | Audit log действий администратора и AUTH | средний | реализовано (JSONL) |
 
 ## Рекомендации перед production

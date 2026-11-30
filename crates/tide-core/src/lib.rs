@@ -51,6 +51,15 @@ impl Message {
         self.flags & flags::DELETED != 0
     }
 
+    pub fn auto_submitted(&self) -> Option<String> {
+        auto_submitted(&self.raw)
+    }
+
+    pub fn is_auto_reply(&self) -> bool {
+        self.auto_submitted()
+            .is_some_and(|value| !value.eq_ignore_ascii_case("no"))
+    }
+
     pub fn normalized_subject(&self) -> String {
         let mut value = self.subject.trim();
         loop {
@@ -100,6 +109,24 @@ impl Message {
     }
 }
 
+pub fn auto_submitted(raw: &[u8]) -> Option<String> {
+    let headers_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(raw.len());
+    let headers = String::from_utf8_lossy(&raw[..headers_end]);
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("auto-submitted") {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
 pub fn thread_subject(subject: &str) -> String {
     let mut value = subject.trim();
     loop {
@@ -117,4 +144,16 @@ pub fn thread_subject(subject: &str) -> String {
         }
     }
     value.to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_auto_submitted_header() {
+        let raw = b"Auto-Submitted: auto-replied\r\nSubject: x\r\n\r\nbody";
+        assert_eq!(auto_submitted(raw).as_deref(), Some("auto-replied"));
+        assert!(auto_submitted(b"Subject: x\r\n\r\nbody").is_none());
+    }
 }
