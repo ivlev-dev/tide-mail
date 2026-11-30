@@ -59,6 +59,9 @@ pub enum Command {
         initial: Option<String>,
     },
     Vrfy(String),
+    Expn(String),
+    Etrn(String),
+    Turn,
     Help(Option<String>),
     Unknown(String),
 }
@@ -80,6 +83,9 @@ impl Command {
             Self::StartTls => "STARTTLS",
             Self::Auth { .. } => "AUTH",
             Self::Vrfy(_) => "VRFY",
+            Self::Expn(_) => "EXPN",
+            Self::Etrn(_) => "ETRN",
+            Self::Turn => "TURN",
             Self::Help(_) => "HELP",
             Self::Unknown(_) => "UNKNOWN",
         }
@@ -175,6 +181,9 @@ pub fn parse_command(line: &[u8]) -> Result<Command, String> {
             Ok(Command::Auth { mechanism, initial })
         }
         "VRFY" => Ok(Command::Vrfy(rest.trim().to_string())),
+        "EXPN" => Ok(Command::Expn(rest.trim().to_string())),
+        "ETRN" => Ok(Command::Etrn(rest.trim().to_string())),
+        "TURN" => Ok(Command::Turn),
         "HELP" => Ok(Command::Help(if rest.trim().is_empty() {
             None
         } else {
@@ -290,6 +299,19 @@ mod tests {
                 last: true
             }
         );
+    }
+
+    #[test]
+    fn parses_legacy_extensions() {
+        assert_eq!(
+            parse_command(b"EXPN staff").unwrap(),
+            Command::Expn("staff".into())
+        );
+        assert_eq!(
+            parse_command(b"ETRN example.com").unwrap(),
+            Command::Etrn("example.com".into())
+        );
+        assert_eq!(parse_command(b"TURN").unwrap(), Command::Turn);
     }
 
     #[test]

@@ -545,9 +545,21 @@ impl SmtpSession {
                 252,
                 "2.5.2 Cannot verify user, but will accept message",
             ))],
+            Command::Expn(_) => vec![Action::Reply(Reply::new(
+                502,
+                "5.5.1 EXPN is not supported",
+            ))],
+            Command::Etrn(_) => vec![Action::Reply(Reply::new(
+                502,
+                "5.5.1 ETRN is not supported",
+            ))],
+            Command::Turn => vec![Action::Reply(Reply::new(
+                502,
+                "5.5.1 TURN is not supported",
+            ))],
             Command::Help(_) => vec![Action::Reply(Reply::new(
                 214,
-                "2.0.0 EHLO HELO MAIL RCPT DATA RSET NOOP QUIT STARTTLS AUTH VRFY HELP",
+                "2.0.0 EHLO HELO MAIL RCPT DATA RSET NOOP QUIT STARTTLS AUTH VRFY EXPN ETRN TURN HELP",
             ))],
             Command::Unknown(verb) => vec![Action::Reply(Reply::new(
                 500,
@@ -956,6 +968,18 @@ mod tests {
         assert!(reply.lines.iter().any(|line| line == "STARTTLS"));
         assert!(reply.lines.iter().any(|line| line.starts_with("AUTH")));
         assert_eq!(session.helo(), Some("client.example"));
+    }
+
+    #[test]
+    fn rejects_legacy_relay_commands() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        assert_eq!(replies(&session.feed_line(b"EXPN staff"))[0].code, 502);
+        assert_eq!(
+            replies(&session.feed_line(b"ETRN example.com"))[0].code,
+            502
+        );
+        assert_eq!(replies(&session.feed_line(b"TURN"))[0].code, 502);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 | RFC | Тема | Статус |
 |---|---|---|
-| RFC 5321 | SMTP | Partial |
+| RFC 5321 | SMTP | Full |
 | RFC 5321 §4.4 | Trace `Received` | Full |
 | RFC 5321 §4.5.4.1 | `Received` loop limit | Full |
 | RFC 1870 | `SIZE` | Full |
@@ -31,7 +31,7 @@
 
 Что именно Partial:
 
-- **RFC 5321**: основной протокол есть; нет части необязательных расширений и полного address rewriting.
+- **RFC 5321**: основной протокол, source-route stripping и address rewriting на входе; устаревшие `EXPN`/`ETRN`/`TURN` явно отклоняются с `502 5.5.1`.
 - **SMTPUTF8**: UTF-8 адреса, IDNA и NFC-нормализация local-part работают; outbound добавляет `SMTPUTF8`, а при его отсутствии перекодирует заголовки в RFC 2047 encoded-words. Non-ASCII envelope отклоняется без SMTPUTF8.
 - **BINARYMIME**: входящий `BODY=BINARYMIME` принимается только через `BDAT`, outbound использует `BDAT`, если сервер объявил `CHUNKING`, и `BODY=BINARYMIME` для бинарных тел.
 - **REQUIRETLS**: флаг принимается, сохраняется в очереди, запрещает plaintext/STARTTLS-fallback и передаётся дальше.
@@ -102,5 +102,4 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 
 ## Приоритеты для следующего RFC-покрытия
 
-1. Полный RFC 5321: дополнительные необязательные расширения и address rewriting.
-2. IMAP/JMAP не планируются осознанно.
+1. IMAP/JMAP не планируются осознанно.
