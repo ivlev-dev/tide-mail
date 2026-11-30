@@ -1,5 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use unicode_normalization::UnicodeNormalization;
+
 pub fn validate_address(address: &str, smtputf8: bool) -> Result<String, String> {
     let address = strip_source_route(address);
     if address.is_empty() || address == "<>" {
@@ -34,6 +36,11 @@ pub fn validate_address(address: &str, smtputf8: bool) -> Result<String, String>
             return Err("invalid character in quoted local part".into());
         }
     }
+    let local = if quoted {
+        local.to_string()
+    } else {
+        local.nfc().collect::<String>()
+    };
     let domain = normalize_domain(domain, smtputf8)?;
     Ok(format!("{local}@{domain}"))
 }
@@ -109,6 +116,14 @@ mod tests {
             "\"a b\"@example.com"
         );
         assert_eq!(validate_address("<>", false).unwrap(), "");
+    }
+
+    #[test]
+    fn normalizes_unicode_local_part() {
+        assert_eq!(
+            validate_address("e\u{301}@example.com", true).unwrap(),
+            "\u{e9}@example.com"
+        );
     }
 
     #[test]

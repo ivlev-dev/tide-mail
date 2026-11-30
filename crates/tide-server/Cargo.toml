@@ -48,6 +48,7 @@ tide-sync = { path = "../tide-sync" }
 tide-spam = { path = "../tide-spam" }
 toml = "0.8"
 uuid.workspace = true
+unicode-normalization.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]

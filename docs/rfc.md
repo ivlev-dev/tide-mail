@@ -16,11 +16,11 @@
 | RFC 3030 | `CHUNKING`/`BDAT` | Full |
 | RFC 3030 | `BINARYMIME` | Full |
 | RFC 3461 | DSN-параметры `RET`, `ENVID`, `NOTIFY`, `ORCPT` | Full |
-| RFC 3464 | Формат DSN | Partial |
+| RFC 3464 | Формат DSN | Full |
 | RFC 4954 | AUTH, initial response, cancel | Full |
 | RFC 3207 | STARTTLS | Full |
 | RFC 6409 | Submission | Full |
-| RFC 8689 | `REQUIRETLS` | Partial |
+| RFC 8689 | `REQUIRETLS` | Full |
 | RFC 2033 | LMTP | Full |
 | RFC 4468 | `BURL` | Partial |
 | RFC 4865 | `FUTURERELEASE` | Full |
@@ -32,10 +32,10 @@
 Что именно Partial:
 
 - **RFC 5321**: основной протокол есть; нет части необязательных расширений и полного address rewriting.
-- **SMTPUTF8**: UTF-8 адреса и IDNA работают; нет перекодирования заголовков и нормализации Unicode local-part.
+- **SMTPUTF8**: UTF-8 адреса, IDNA и NFC-нормализация local-part работают; outbound добавляет `SMTPUTF8` и отклоняет доставку серверу без SMTPUTF8 вместо RFC 2047 downgrade заголовков.
 - **BINARYMIME**: входящий `BODY=BINARYMIME` принимается только через `BDAT`, outbound использует `BDAT`, если сервер объявил `CHUNKING`, и `BODY=BINARYMIME` для бинарных тел.
-- **REQUIRETLS**: флаг принимается, сохраняется в очереди и учитывается при outbound TLS; нет полного цепочечного поведения RFC 8689.
-- **DSN format**: multipart/report, `message/delivery-status`, `Original-Recipient`, `Original-Envelope-Id`, `RET=FULL`, `Arrival-Date`, `Deliver-By-Date` и `Future-Release-Request` есть.
+- **REQUIRETLS**: флаг принимается, сохраняется в очереди, запрещает plaintext/STARTTLS-fallback и передаётся дальше.
+- **DSN format**: multipart/report, `message/delivery-status`, `Original-Recipient`, `Original-Envelope-Id`, `RET=FULL`, `Arrival-Date`, `Last-Attempt-Date`, `Remote-MTA`, `Final-Log-ID`, `Will-Retry-Until`, `Deliver-By-Date` и `Future-Release-Request` есть.
 - **FUTURERELEASE**: `HOLDFOR=<секунды>` и `HOLDUNTIL=<RFC 3339 UTC>`, EHLO объявляет максимум, проверяется конфликт с `DELIVERBY`.
 - **DELIVERBY**: `BY=<секунды>;<R|N>`, `R` прекращает попытки и шлёт failure DSN `5.4.7`, `N` шлёт delayed DSN `4.4.7` и продолжает попытки; параметр передаётся дальше с оставшимся временем.
 - **Source routes**: входящий source route отбрасывается при валидации адреса.
@@ -51,7 +51,7 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 | RFC 6376 | DKIM | Full (mail-auth) |
 | RFC 7489/9989 | DMARC | Full (mail-auth) |
 | RFC 8601 | Authentication-Results | Full |
-| RFC 8461 | MTA-STS | Partial |
+| RFC 8461 | MTA-STS | Full |
 | RFC 7672 | DANE | Full |
 | RFC 8460 | TLS-RPT | Full |
 | RFC 8617 | ARC | Partial |
@@ -59,9 +59,9 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 
 Что именно Partial:
 
-- **MTA-STS**: enforce, загрузка политики, reporting через TLS-RPT и дисковый кеш политик с учётом `max_age`.
+- **MTA-STS**: enforce, загрузка политики, reporting через TLS-RPT, дисковый кеш с учётом `max_age`; ошибка TXT/HTTP-загрузки политики попадает в TLS-RPT как `sts-policy-fetch-error`.
 - **DANE**: TLSA usage 2 и 3, selector 0/1, matching 0/1/2 (SHA-512 включён); для DANE-TA дополнительно валидируется цепь через WebPKI с найденным trust anchor.
-- **TLS-RPT**: учитываются и успешные TLS-сессии, и сбои, включая MTA-STS.
+- **TLS-RPT**: учитываются успешные TLS-сессии и сбои, включая MTA-STS; отчёт содержит `sending-mta-ip`, `receiving-mx-hostname`, `failure-reason-code` и агрегированные счётчики.
 - **ARC**: проверка входящих цепей и запечатывание следующего сета (`i=n+1`) при валидной цепи.
 - **DKIM2**: проверка входящих подписей, участие в DMARC, продолжение цепочки для своего домена и подпись новых сообщений.
 
@@ -89,7 +89,7 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 | RFC 2047 | Encoded words | Full (mail-parser) |
 | RFC 2231 | MIME parameters | Full (mail-parser) |
 | RFC 3464 | DSN body | Partial |
-| RFC 3834 | Auto-Submitted | Partial |
+| RFC 3834 | Auto-Submitted | Full |
 
 ## Не SMTP
 
@@ -103,6 +103,6 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 ## Приоритеты для следующего RFC-покрытия
 
 1. `URLAUTH`/`URLFETCH` для полного RFC 4468.
-2. Полные опциональные поля DSN и DMARC.
-3. Отчёт MTA-STS о неудачной загрузке политики.
-4. Wildcard-подтверждения external destination для DMARC.
+2. RFC 2047 downgrade заголовков для серверов без SMTPUTF8.
+3. Полный ARC/DKIM2 chain validation.
+4. Хранение и фильтрация `Auto-Submitted` в доменной модели.

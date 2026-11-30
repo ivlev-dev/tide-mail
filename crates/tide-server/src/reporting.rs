@@ -44,6 +44,8 @@ struct TlsEvent {
     sending_mta: String,
     receiving_mta: String,
     #[serde(default)]
+    failure_reason_code: Option<String>,
+    #[serde(default)]
     success: bool,
 }
 
@@ -108,6 +110,7 @@ impl Reports {
         let _ = append_json(&self.dir.join("dmarc.jsonl"), &event);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_tls_failure(
         &self,
         domain: &str,
@@ -116,6 +119,7 @@ impl Reports {
         result_type: &str,
         sending_mta: &str,
         receiving_mta: &str,
+        failure_reason_code: Option<&str>,
     ) {
         if !self.tls_enabled || rua.is_empty() {
             return;
@@ -128,6 +132,7 @@ impl Reports {
             result_type: result_type.to_string(),
             sending_mta: sending_mta.to_string(),
             receiving_mta: receiving_mta.to_string(),
+            failure_reason_code: failure_reason_code.map(str::to_string),
             success: false,
         };
         let _ = append_json(&self.dir.join("tlsrpt.jsonl"), &event);
@@ -152,6 +157,7 @@ impl Reports {
             result_type: String::new(),
             sending_mta: sending_mta.to_string(),
             receiving_mta: receiving_mta.to_string(),
+            failure_reason_code: None,
             success: true,
         };
         let _ = append_json(&self.dir.join("tlsrpt.jsonl"), &event);
@@ -441,18 +447,51 @@ fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<
         .map(|record| record.policy_type.as_str())
         .unwrap_or("smtp-tls");
     let successes = records.iter().filter(|record| record.success).count();
-    let failures = records
-        .iter()
-        .filter(|record| !record.success)
-        .map(|record| {
-            json!({
-                "result-type": record.result_type,
-                "sending-mta-ip": record.sending_mta,
-                "receiving-mta-ip": record.receiving_mta,
-                "failed-session-count": 1
-            })
-        })
+    let mut failure_counts: BTreeMap<(String, String, String, Option<String>), u32> =
+        BTreeMap::new();
+    let mut mx_hosts = Vec::new();
+    for record in records {
+        if !record.success {
+            let key = (
+                record.result_type.clone(),
+                record.sending_mta.clone(),
+                record.receiving_mta.clone(),
+                record.failure_reason_code.clone(),
+            );
+            *failure_counts.entry(key).or_default() += 1;
+        }
+        if !record.receiving_mta.is_empty() && !mx_hosts.contains(&record.receiving_mta) {
+            mx_hosts.push(record.receiving_mta.clone());
+        }
+    }
+    let failures = failure_counts
+        .into_iter()
+        .map(
+            |((result_type, sending_mta, receiving_mta, reason), count)| {
+                let mut detail = json!({
+                    "result-type": result_type,
+                    "sending-mta-ip": sending_mta,
+                    "receiving-mx-hostname": receiving_mta,
+                    "failed-session-count": count
+                });
+                if let Some(reason) = reason {
+                    detail["failure-reason-code"] = json!(reason);
+                }
+                detail
+            },
+        )
         .collect::<Vec<_>>();
+    let policy_string = if policy_type == "dane" {
+        vec!["version: TLSA 1 1 1".to_string()]
+    } else if policy_type == "sts" {
+        vec![
+            "version: STSv1".to_string(),
+            "mode: enforce".to_string(),
+            format!("mx: {domain}"),
+        ]
+    } else {
+        vec!["version: TLS 1.2".to_string()]
+    };
     let report = json!({
         "organization-name": "Tide Mail",
         "date-range": {
@@ -464,8 +503,9 @@ fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<
         "policies": [{
             "policy": {
                 "policy-type": policy_type,
-                "policy-string": ["version: STSv1".to_string(), "mode: enforce".to_string()],
-                "domain": domain
+                "policy-string": policy_string,
+                "policy-domain": domain,
+                "mx-host": mx_hosts
             },
             "summary": {
                 "total-successful-session-count": successes,
@@ -533,6 +573,7 @@ mod tests {
                 result_type: "certificate-expired".into(),
                 sending_mta: "192.0.2.1".into(),
                 receiving_mta: "192.0.2.2".into(),
+                failure_reason_code: Some("certificate-expired".into()),
                 success: false,
             }],
         );
@@ -558,6 +599,7 @@ mod tests {
                     result_type: String::new(),
                     sending_mta: "192.0.2.1".into(),
                     receiving_mta: "192.0.2.2".into(),
+                    failure_reason_code: None,
                     success: true,
                 },
                 TlsEvent {
@@ -568,6 +610,7 @@ mod tests {
                     result_type: "tls-connection-failure".into(),
                     sending_mta: "192.0.2.1".into(),
                     receiving_mta: "192.0.2.3".into(),
+                    failure_reason_code: None,
                     success: false,
                 },
             ],

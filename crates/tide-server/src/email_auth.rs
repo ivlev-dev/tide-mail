@@ -418,7 +418,22 @@ async fn authorize_destination(
         return vec![destination.to_string()];
     }
     let name = format!("{policy_domain}._report._dmarc.{destination_domain}");
-    for record in txt_records(resolver, &name).await {
+    let records = txt_records(resolver, &name).await;
+    let allowed = authorize_dmarc_records(&records, destination, destination_domain);
+    if !allowed.is_empty() || !records.is_empty() {
+        return allowed;
+    }
+    let wildcard = format!("*._report._dmarc.{destination_domain}");
+    let records = txt_records(resolver, &wildcard).await;
+    authorize_dmarc_records(&records, destination, destination_domain)
+}
+
+fn authorize_dmarc_records(
+    records: &[String],
+    destination: &str,
+    destination_domain: &str,
+) -> Vec<String> {
+    for record in records {
         let normalized = record.trim_start();
         if !normalized.to_ascii_lowercase().starts_with("v=dmarc1") {
             continue;
@@ -549,6 +564,20 @@ mod tests {
             ]
         );
         assert!(override_destinations("v=DMARC1; p=reject").is_empty());
+    }
+
+    #[test]
+    fn authorizes_dmarc_records() {
+        let records = vec!["v=DMARC1; p=none".to_string()];
+        assert_eq!(
+            authorize_dmarc_records(&records, "reports@example.net", "example.net"),
+            vec!["reports@example.net".to_string()]
+        );
+        let overrides =
+            vec!["v=DMARC1; rua=mailto:one@example.net,mailto:two@other.net".to_string()];
+        assert!(
+            authorize_dmarc_records(&overrides, "reports@example.net", "example.net").is_empty()
+        );
     }
 
     #[test]

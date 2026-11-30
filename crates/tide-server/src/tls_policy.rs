@@ -145,7 +145,13 @@ fn matches_mx(patterns: &[String], host: &str) -> bool {
 fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
     let txt = match lookup_txt(&format!("_mta-sts.{domain}")) {
         Ok(txt) => txt,
-        Err(_) => return Ok(None),
+        Err(error)
+            if error.to_ascii_lowercase().contains("no records")
+                || error.to_ascii_lowercase().contains("nxdomain") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("MTA-STS TXT lookup failed: {error}")),
     };
     if !txt.iter().any(|value| value.contains("v=STSv1")) {
         return Ok(None);

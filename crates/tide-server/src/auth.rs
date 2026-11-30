@@ -7,6 +7,8 @@ use parking_lot::RwLock;
 use rand_core::OsRng;
 use uuid::Uuid;
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::config::AccountConfig;
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,10 @@ pub struct Registry {
     token_ttl_seconds: i64,
 }
 
+fn normalize_email(email: &str) -> String {
+    email.nfc().collect::<String>().to_lowercase()
+}
+
 impl Registry {
     pub fn new(configs: &[AccountConfig], token_ttl_hours: u64) -> Result<Arc<Self>, AuthError> {
         let mut accounts = Vec::with_capacity(configs.len());
@@ -50,7 +56,7 @@ impl Registry {
                 .hash_password(config.password.as_bytes(), &salt)
                 .map_err(|error| AuthError::Hash(error.to_string()))?
                 .to_string();
-            let email = config.email.to_ascii_lowercase();
+            let email = normalize_email(&config.email);
             accounts.push(Account {
                 id: email.clone(),
                 email: email.clone(),
@@ -73,13 +79,13 @@ impl Registry {
 
     pub fn account(&self, email: &str) -> Option<&Account> {
         self.by_email
-            .get(&email.to_ascii_lowercase())
+            .get(&normalize_email(email))
             .and_then(|index| self.accounts.get(*index))
     }
 
     pub fn account_by_id(&self, id: &str) -> Option<&Account> {
         self.by_email
-            .get(&id.to_ascii_lowercase())
+            .get(&normalize_email(id))
             .and_then(|index| self.accounts.get(*index))
     }
 
@@ -181,5 +187,13 @@ mod tests {
         let registry = registry();
         assert!(registry.is_local("ALICE@example.com"));
         assert!(!registry.is_local("bob@example.com"));
+    }
+
+    #[test]
+    fn normalizes_unicode_email() {
+        assert_eq!(
+            normalize_email("e\u{301}@Example.com"),
+            "\u{e9}@example.com"
+        );
     }
 }

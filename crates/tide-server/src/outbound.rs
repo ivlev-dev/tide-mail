@@ -43,6 +43,16 @@ pub struct OutboundJob {
     pub deliver_by: Option<String>,
     #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
+    pub remote_mta: Option<String>,
+    #[serde(default)]
+    pub last_attempt_at: Option<i64>,
+    #[serde(default)]
+    pub final_log_id: Option<String>,
+    #[serde(default)]
+    pub will_retry_until: Option<i64>,
+    #[serde(default)]
+    pub last_local_ip: Option<String>,
 }
 
 #[derive(Clone)]
@@ -146,6 +156,11 @@ impl OutboundQueue {
             future_release: None,
             deliver_by: None,
             created_at: now_secs(),
+            remote_mta: None,
+            last_attempt_at: None,
+            final_log_id: None,
+            will_retry_until: None,
+            last_local_ip: None,
         }
     }
 }
@@ -267,6 +282,8 @@ fn deliver_with_retry(
     };
     let mut delay = Duration::from_secs(1);
     let mut last_error = String::new();
+    let mut last_host = None;
+    let mut last_local_ip = None;
     let mut delayed_sent = false;
     for attempt in 1..=3 {
         if let Some(deadline) = deliver_deadline(job) {
@@ -284,41 +301,61 @@ fn deliver_with_retry(
                     );
                     return;
                 }
-                if !delayed_sent && dsn_enabled && !job.dsn && !job.from.is_empty() {
+                if !delayed_sent
+                    && dsn_enabled
+                    && !job.dsn
+                    && !job.from.is_empty()
+                    && !crate::dsn::is_auto_submitted(&job.raw)
+                {
+                    let mut delayed_job = job.clone();
+                    delayed_job.last_attempt_at = Some(now_secs());
+                    delayed_job.final_log_id = Some(delayed_job.id.clone());
+                    delayed_job.will_retry_until = deliver_deadline(job);
                     send_dsn(
                         dir,
                         sender,
-                        job,
-                        crate::dsn::build_delayed_dsn(job, hostname),
+                        &delayed_job,
+                        crate::dsn::build_delayed_dsn(&delayed_job, hostname),
                     );
                     delayed_sent = true;
                 }
             }
         }
         match deliver_once(hostname, tls, policy, dane, reports, job, &raw) {
-            Ok(()) => {
+            Ok(host) => {
                 eprintln!("outbound {} -> {}: delivered", job.from, job.to);
+                let mut delivered_job = job.clone();
+                delivered_job.remote_mta = Some(host);
+                delivered_job.last_attempt_at = Some(now_secs());
+                delivered_job.final_log_id = Some(delivered_job.id.clone());
                 let wants_success = job
                     .notify
                     .as_deref()
                     .is_some_and(|notify| notify.split(',').any(|value| value == "SUCCESS"));
-                if wants_success && dsn_enabled && !job.dsn && !job.from.is_empty() {
+                if wants_success
+                    && dsn_enabled
+                    && !job.dsn
+                    && !job.from.is_empty()
+                    && !crate::dsn::is_auto_submitted(&job.raw)
+                {
                     send_dsn(
                         dir,
                         sender,
-                        job,
-                        crate::dsn::build_success_dsn(job, hostname),
+                        &delivered_job,
+                        crate::dsn::build_success_dsn(&delivered_job, hostname),
                     );
                 }
                 let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
                 return;
             }
-            Err(error) => {
+            Err(failure) => {
                 eprintln!(
-                    "outbound {} -> {} attempt {attempt}: {error}",
-                    job.from, job.to
+                    "outbound {} -> {} attempt {attempt}: {}",
+                    job.from, job.to, failure.message
                 );
-                last_error = error;
+                last_host = Some(failure.host);
+                last_local_ip = Some(failure.local_ip);
+                last_error = failure.message;
                 if attempt < 3 {
                     std::thread::sleep(delay);
                     delay = delay.saturating_mul(3);
@@ -332,15 +369,21 @@ fn deliver_with_retry(
         job.to,
         dir.join(format!("{}.bin", job.id)).display()
     );
+    let mut failed_job = job.clone();
+    failed_job.remote_mta = last_host;
+    failed_job.last_local_ip = last_local_ip;
+    failed_job.last_attempt_at = Some(now_secs());
+    failed_job.final_log_id = Some(failed_job.id.clone());
+    failed_job.will_retry_until = deliver_deadline(job);
     if let Some(reports) = reports {
-        record_tls_failure(reports, job, &last_error);
+        record_tls_failure(reports, &failed_job, &last_error);
     }
     fail_permanently(
         hostname,
         dsn_enabled,
         dir,
         sender,
-        job,
+        &failed_job,
         "delivery attempt failed",
         "5.0.0",
         false,
@@ -363,6 +406,11 @@ fn send_dsn(dir: &Path, sender: &Sender<OutboundJob>, job: &OutboundJob, raw: Ve
         future_release: None,
         deliver_by: None,
         created_at: now_secs(),
+        remote_mta: None,
+        last_attempt_at: job.last_attempt_at,
+        final_log_id: job.final_log_id.clone(),
+        will_retry_until: job.will_retry_until,
+        last_local_ip: job.last_local_ip.clone(),
     };
     if let Some(dsn_job) = write_job(dir, dsn_job) {
         let _ = sender.send(dsn_job);
@@ -375,6 +423,7 @@ fn record_tls_success(
     host: &str,
     require_tls: bool,
     dane: bool,
+    local_ip: &str,
 ) {
     let Some(domain) = job.to.rsplit_once('@').map(|(_, domain)| domain) else {
         return;
@@ -395,7 +444,7 @@ fn record_tls_success(
     } else {
         "smtp-tls"
     };
-    reports.record_tls_success(domain, &destinations, policy_type, &job.from, host);
+    reports.record_tls_success(domain, &destinations, policy_type, local_ip, host);
 }
 
 fn record_tls_failure(reports: &Reports, job: &OutboundJob, error: &str) {
@@ -423,13 +472,21 @@ fn record_tls_failure(reports: &Reports, job: &OutboundJob, error: &str) {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect::<Vec<_>>();
+    let reason_code = if lower.contains("expired") {
+        Some("certificate-expired")
+    } else if lower.contains("certificate") {
+        Some("x509-certificate-error")
+    } else {
+        None
+    };
     reports.record_tls_failure(
         domain,
         &destinations,
         policy_type,
         result_type,
-        &job.from,
-        &job.to,
+        job.last_local_ip.as_deref().unwrap_or(""),
+        job.remote_mta.as_deref().unwrap_or(""),
+        reason_code,
     );
 }
 
@@ -448,7 +505,12 @@ fn fail_permanently(
     let suppress_dsn = notify.split(',').any(|value| value == "NEVER")
         || (!notify.is_empty() && !notify.split(',').any(|value| value == "FAILURE"));
     let mut reported = false;
-    if dsn_enabled && !job.dsn && !job.from.is_empty() && !suppress_dsn {
+    if dsn_enabled
+        && !job.dsn
+        && !job.from.is_empty()
+        && !suppress_dsn
+        && !crate::dsn::is_auto_submitted(&job.raw)
+    {
         let dsn = crate::dsn::build_failure_dsn_with_status(job, hostname, reason, status);
         let dsn_job = OutboundJob {
             id: String::new(),
@@ -465,6 +527,11 @@ fn fail_permanently(
             future_release: None,
             deliver_by: None,
             created_at: now_secs(),
+            remote_mta: job.remote_mta.clone(),
+            last_attempt_at: job.last_attempt_at,
+            final_log_id: job.final_log_id.clone(),
+            will_retry_until: job.will_retry_until,
+            last_local_ip: job.last_local_ip.clone(),
         };
         if let Some(dsn_job) = write_job(dir, dsn_job) {
             let _ = sender.send(dsn_job);
@@ -488,6 +555,22 @@ fn write_job(dir: &Path, mut job: OutboundJob) -> Option<OutboundJob> {
     Some(job)
 }
 
+struct DeliverFailure {
+    host: String,
+    local_ip: String,
+    message: String,
+}
+
+impl DeliverFailure {
+    fn new(host: &str, local_ip: &str, message: impl Into<String>) -> Self {
+        Self {
+            host: host.to_string(),
+            local_ip: local_ip.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver_once(
     hostname: &str,
@@ -497,22 +580,31 @@ fn deliver_once(
     reports: Option<&Arc<Reports>>,
     job: &OutboundJob,
     raw: &[u8],
-) -> Result<(), String> {
+) -> Result<String, DeliverFailure> {
     let domain = job
         .to
         .rsplit_once('@')
         .map(|(_, domain)| domain)
-        .ok_or_else(|| "recipient has no domain".to_string())?;
-    let hosts = resolve_mx(domain)?;
-    let require_tls = policy.check(domain, &hosts, tls)? || job.require_tls;
-    let mut last_error = String::new();
+        .ok_or_else(|| DeliverFailure::new("", "", "recipient has no domain"))?;
+    let hosts = resolve_mx(domain).map_err(|error| DeliverFailure::new(domain, "", error))?;
+    let require_tls = policy.check(domain, &hosts, tls).map_err(|error| {
+        DeliverFailure::new(domain, "", format!("MTA-STS policy error: {error}"))
+    })? || job.require_tls;
+    if job.require_tls && !tls {
+        return Err(DeliverFailure::new(
+            domain,
+            "",
+            "REQUIRETLS is set, but outbound TLS is disabled",
+        ));
+    }
+    let mut last = DeliverFailure::new(domain, "", "no MX hosts");
     for host in hosts {
         match deliver_host(hostname, tls, dane, require_tls, reports, &host, job, raw) {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = error,
+            Ok(()) => return Ok(host),
+            Err(error) => last = error,
         }
     }
-    Err(last_error)
+    Err(last)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -525,20 +617,34 @@ fn deliver_host(
     host: &str,
     job: &OutboundJob,
     raw: &[u8],
-) -> Result<(), String> {
-    let stream = TcpStream::connect((host, 25u16)).map_err(|error| error.to_string())?;
+) -> Result<(), DeliverFailure> {
+    let mut local_ip = String::new();
+    let stream = TcpStream::connect((host, 25u16))
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
+    local_ip = stream
+        .local_addr()
+        .map(|address| address.ip().to_string())
+        .unwrap_or_default();
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(60)))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
     let mut client = SmtpClient::new(stream);
-    let greeting = client.read_reply().map_err(|error| error.to_string())?;
+    let greeting = client
+        .read_reply()
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
     if greeting.code != 220 {
-        return Err(format!("unexpected greeting: {greeting}"));
+        return Err(DeliverFailure::new(
+            host,
+            &local_ip,
+            format!("unexpected greeting: {greeting}"),
+        ));
     }
-    let ehlo = client.ehlo(hostname).map_err(|error| error.to_string())?;
+    let ehlo = client
+        .ehlo(hostname)
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
     let offers_starttls = ehlo
         .lines
         .iter()
@@ -549,28 +655,60 @@ fn deliver_host(
         Vec::new()
     };
     if (require_tls || !records.is_empty()) && !offers_starttls {
-        return Err(format!(
-            "TLS is required for {host}, but STARTTLS is not offered"
+        return Err(DeliverFailure::new(
+            host,
+            &local_ip,
+            format!("TLS is required for {host}, but STARTTLS is not offered"),
         ));
     }
     if !records.is_empty() && !tls {
-        return Err(format!("DANE for {host} requires TLS"));
+        return Err(DeliverFailure::new(
+            host,
+            &local_ip,
+            format!("DANE for {host} requires TLS"),
+        ));
     }
     if tls && offers_starttls {
         let reply = client
             .command("STARTTLS")
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
         if reply.code == 220 {
             let stream = client.into_inner();
-            let tls_stream = tls_stream(stream, host, &records)?;
+            let tls_stream = tls_stream(stream, host, &records)
+                .map_err(|error| DeliverFailure::new(host, &local_ip, error))?;
             if let Some(reports) = reports {
-                record_tls_success(reports, job, host, require_tls, !records.is_empty());
+                record_tls_success(
+                    reports,
+                    job,
+                    host,
+                    require_tls,
+                    !records.is_empty(),
+                    &local_ip,
+                );
             }
             let client = SmtpClient::new(tls_stream);
-            return send_with_client(client, hostname, job, raw);
+            return send_with_client(client, hostname, job, raw)
+                .map_err(|error| DeliverFailure::new(host, &local_ip, error));
+        }
+        if require_tls || !records.is_empty() {
+            return Err(DeliverFailure::new(
+                host,
+                &local_ip,
+                format!("STARTTLS failed for {host}: {reply}"),
+            ));
         }
     }
     send_with_client(client, hostname, job, raw)
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error))
+}
+
+fn headers_need_smtputf8(raw: &[u8]) -> bool {
+    let end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(raw.len());
+    raw[..end].iter().any(|byte| *byte >= 0x80)
 }
 
 fn send_with_client<S: std::io::Read + std::io::Write>(
@@ -592,11 +730,22 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
         .lines
         .iter()
         .any(|line| line.eq_ignore_ascii_case("8BITMIME"));
+    let smtputf8 = ehlo
+        .lines
+        .iter()
+        .any(|line| line.eq_ignore_ascii_case("SMTPUTF8"));
     let binary = raw.contains(&0);
     if binary && !binarymime {
         return Err("recipient does not support BINARYMIME".into());
     }
+    let needs_smtputf8 = !job.from.is_ascii() || !job.to.is_ascii() || headers_need_smtputf8(raw);
+    if needs_smtputf8 && !smtputf8 {
+        return Err("recipient does not support SMTPUTF8".into());
+    }
     let mut mail = format!("MAIL FROM:<{}>", job.from);
+    if needs_smtputf8 {
+        mail.push_str(" SMTPUTF8");
+    }
     if let Some(ret) = &job.dsn_ret {
         mail.push_str(&format!(" RET={ret}"));
     }
@@ -724,6 +873,11 @@ mod tests {
             future_release: None,
             deliver_by: None,
             created_at: 1000,
+            remote_mta: None,
+            last_attempt_at: None,
+            final_log_id: None,
+            will_retry_until: None,
+            last_local_ip: None,
         }
     }
 
@@ -744,5 +898,15 @@ mod tests {
         job.deliver_by = Some("".into());
         assert_eq!(release_at(&job), None);
         assert_eq!(deliver_deadline(&job), None);
+    }
+
+    #[test]
+    fn detects_smtputf8_headers() {
+        assert!(headers_need_smtputf8(
+            "Subject: Привет\r\n\r\nbody".as_bytes()
+        ));
+        assert!(!headers_need_smtputf8(
+            "Subject: hi\r\n\r\nПривет".as_bytes()
+        ));
     }
 }

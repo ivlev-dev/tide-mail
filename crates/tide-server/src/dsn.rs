@@ -7,6 +7,25 @@ pub fn is_dsn(raw: &[u8]) -> bool {
     head.contains("multipart/report") && head.contains("report-type=delivery-status")
 }
 
+pub fn is_auto_submitted(raw: &[u8]) -> bool {
+    let headers_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .unwrap_or(raw.len());
+    let headers = String::from_utf8_lossy(&raw[..headers_end]);
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("auto-submitted") {
+            let value = value.trim();
+            return !value.eq_ignore_ascii_case("no");
+        }
+    }
+    false
+}
+
 #[allow(dead_code)]
 pub fn build_failure_dsn(job: &OutboundJob, hostname: &str, reason: &str) -> Vec<u8> {
     build_failure_dsn_with_status(job, hostname, reason, "5.0.0")
@@ -102,6 +121,7 @@ fn build_delivery_dsn(
              Arrival-Date: {}\r\n{}\
              Final-Recipient: rfc822; {}\r\n\
              {}\
+             {}\
              Action: {action}\r\n\
              Status: {status}\r\n\
              Diagnostic-Code: smtp; {reason}\r\n\
@@ -115,6 +135,7 @@ fn build_delivery_dsn(
                 .as_ref()
                 .map(|orcpt| format!("Original-Recipient: {orcpt}\r\n"))
                 .unwrap_or_default(),
+            dsn_attempt_fields(job),
             job.envid
                 .as_ref()
                 .map(|envid| format!("Original-Envelope-Id: {envid}\r\n"))
@@ -163,6 +184,29 @@ fn dsn_dates(job: &OutboundJob) -> String {
             release.clone()
         };
         fields.push_str(&format!("Future-Release-Request: {value}\r\n"));
+    }
+    fields
+}
+
+fn dsn_attempt_fields(job: &OutboundJob) -> String {
+    let mut fields = String::new();
+    if let Some(remote) = &job.remote_mta {
+        fields.push_str(&format!("Remote-MTA: dns; {remote}\r\n"));
+    }
+    if let Some(last_attempt) = job.last_attempt_at {
+        fields.push_str(&format!(
+            "Last-Attempt-Date: {}\r\n",
+            mail_parser::DateTime::from_timestamp(last_attempt).to_rfc822()
+        ));
+    }
+    if let Some(log_id) = &job.final_log_id {
+        fields.push_str(&format!("Final-Log-ID: {log_id}\r\n"));
+    }
+    if let Some(retry_until) = job.will_retry_until {
+        fields.push_str(&format!(
+            "Will-Retry-Until: {}\r\n",
+            mail_parser::DateTime::from_timestamp(retry_until).to_rfc822()
+        ));
     }
     fields
 }
@@ -216,19 +260,23 @@ pub fn build_success_dsn(job: &OutboundJob, hostname: &str) -> Vec<u8> {
     out.extend_from_slice(
         format!(
             "Reporting-MTA: dns; {hostname}\r\n\
-             X-Tide-Queue-ID: {}\r\n\r\n\
+             X-Tide-Queue-ID: {}\r\n\
+             Arrival-Date: {}\r\n\r\n\
              Final-Recipient: rfc822; {}\r\n\
+             {}\
              {}\
              {}\
              Action: delivered\r\n\
              Status: 2.0.0\r\n\
              Original-Message-ID: {message_id}\r\n",
             job.id,
+            mail_parser::DateTime::from_timestamp(job.created_at.max(0)).to_rfc822(),
             job.to,
             job.orcpt
                 .as_ref()
                 .map(|orcpt| format!("Original-Recipient: {orcpt}\r\n"))
                 .unwrap_or_default(),
+            dsn_attempt_fields(job),
             job.envid
                 .as_ref()
                 .map(|envid| format!("Original-Envelope-Id: {envid}\r\n"))
@@ -268,6 +316,11 @@ mod tests {
             future_release: None,
             deliver_by: None,
             created_at: 0,
+            remote_mta: None,
+            last_attempt_at: None,
+            final_log_id: None,
+            will_retry_until: None,
+            last_local_ip: None,
         }
     }
 
@@ -293,6 +346,32 @@ mod tests {
         let text = String::from_utf8_lossy(&dsn);
         assert!(text.contains("Action: delivered"));
         assert!(text.contains("Status: 2.0.0"));
+    }
+
+    #[test]
+    fn detects_auto_submitted() {
+        assert!(is_auto_submitted(
+            b"Auto-Submitted: auto-replied\r\nSubject: x\r\n\r\nbody"
+        ));
+        assert!(!is_auto_submitted(
+            b"Auto-Submitted: no\r\nSubject: x\r\n\r\nbody"
+        ));
+        assert!(!is_auto_submitted(b"Subject: x\r\n\r\nbody"));
+    }
+
+    #[test]
+    fn includes_attempt_fields() {
+        let mut job = job();
+        job.remote_mta = Some("mx.example.com".into());
+        job.last_attempt_at = Some(1000);
+        job.final_log_id = Some("log-1".into());
+        job.will_retry_until = Some(2000);
+        let dsn = build_delayed_dsn(&job, "mail.local");
+        let text = String::from_utf8_lossy(&dsn);
+        assert!(text.contains("Remote-MTA: dns; mx.example.com"));
+        assert!(text.contains("Last-Attempt-Date:"));
+        assert!(text.contains("Final-Log-ID: log-1"));
+        assert!(text.contains("Will-Retry-Until:"));
     }
 
     #[test]
