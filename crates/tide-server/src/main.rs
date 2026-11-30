@@ -29,6 +29,9 @@ use crate::app::App;
 use crate::auth::Registry;
 use crate::config::Config;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let config_path = std::env::args()
         .skip(1)

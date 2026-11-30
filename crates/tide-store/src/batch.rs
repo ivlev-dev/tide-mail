@@ -17,7 +17,7 @@ pub const KIND_NOTE: u16 = 6;
 pub const RECORD_FLAG_ZSTD: u32 = 1 << 0;
 pub const RECORD_FLAG_NO_COMPRESS: u32 = 1 << 1;
 
-const ZSTD_THRESHOLD: usize = 1024;
+const ZSTD_THRESHOLD: usize = 4096;
 const ZSTD_MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

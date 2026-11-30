@@ -19,17 +19,19 @@ cargo run --release -p tide-store --example bench
 ## Результат на тестовой машине
 
 ```text
-messages=5000 append=178ms (28048/s) snapshot=23ms search100=2.1ms hits=5000 reopen=19ms
-same-account concurrent messages=16000 append=345ms (46311/s) apply_pending=16000
+messages=5000 append=134ms (37342/s) snapshot=13ms search100=2.0ms hits=5000 reopen=8ms
+same-account concurrent messages=16000 append=215ms (74491/s) apply_pending=16000
+multi-account concurrent messages=16000 append=149ms (107309/s)
 ```
 
 | Метрика | Значение |
 |---|---|
-| durable append, один поток | ~28 000 msg/s |
-| group commit, 16 потоков | ~46 000 msg/s |
-| snapshot 5k | ~25 мс |
-| поиск, первый запрос | ~0.8 мс |
-| reopen со снапшотом | ~19.9 мс |
+| durable append, один поток | ~37 000 msg/s |
+| group commit, same account | ~72 000 msg/s |
+| group commit, 8 accounts | ~107 000 msg/s |
+| snapshot 5k | ~13 мс |
+| поиск, 100 запросов | ~2 мс |
+| reopen со снапшотом | ~8 мс |
 
 Цифры зависят от диска: `RWF_DSYNC` упирается в fsync/кэш накопителя. На NVMe результаты выше, на HDD — ниже.
 
@@ -51,6 +53,20 @@ same-account concurrent messages=16000 append=345ms (46311/s) apply_pending=1600
 14. **API stats без клонирования.** `account_stats` больше не копирует тела всех писем аккаунта при каждом list/mailboxes.
 15. **pwritev2 + RWF_DSYNC.** Lane-запись ушла с io_uring-SQE на прямой `pwritev2`, сеть остаётся на io_uring. Это дало ~17% на append.
 16. **Кэш поисковых запросов.** 512 запросов на шард с инвалидацией по версии; повторные запросы ~20 мкс.
+17. **mimalloc.** Глобальный аллокатор для сервера и бенчмарков: +15–25% на append/index.
+18. **ahash.** Postings и `by_id` переведены на `AHashMap`; индексация 65 → 62 мс на 5000 писем.
+19. **Без промежуточного буфера батча.** `encode_batch` пишет records прямо в итоговый буфер; убраны `records_buf` и копия.
+20. **Без копии payload.** `encode_record` не клонирует payload, если zstd не применяется.
+21. **writev вместо склейки.** Lane-группа пишется одним `pwritev2` по iovec, без сборки общего `Vec`.
+22. **Шардированный apply.** До 4 воркеров по lane; токенизация вынесена из-под `catalog`/`changes` write-lock.
+23. **Локатор id → shard.** `ShardedIndex` больше не перебирает 16 шардов на get/update/delete.
+24. **Snapshot-чанки по ссылкам.** При открытии чанки не клонируются; snapshot-поля перемещаются.
+25. **Compaction пачками.** 100 сообщений на `append_messages_with_blobs`, один fsync на пачку; папки сохраняются.
+26. **Outbound scheduler.** Delayed/retry через min-heap без `sleep` и потока на письмо; 4 worker’а.
+27. **Общий Tokio runtime.** DNS/email-auth больше не создают runtime на каждое письмо.
+28. **Кэш DKIM-файла.** PEM читается с диска один раз.
+29. **Auto-Submitted/DSN.** `is_dsn` без 8 КиБ lowercase-копии; `received_hops` только по заголовкам.
+30. **HTTP body без копии.** `send_proto`/`send_error`/вложения пишутся через `write_owned`.
 
 ## Узкие места
 

@@ -3,6 +3,9 @@ use std::time::Instant;
 use tide_core::{Address, Message};
 use tide_store::{Db, StoreOptions};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("bench-multi.tide");

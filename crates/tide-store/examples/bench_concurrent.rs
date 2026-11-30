@@ -3,6 +3,9 @@ use std::time::Instant;
 use tide_core::{Address, Message};
 use tide_store::{Db, StoreOptions};
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn message(index: usize) -> Message {
     Message {
         id: format!("c{index}"),

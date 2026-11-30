@@ -23,6 +23,7 @@ bincode.workspace = true
 hickory-resolver.workspace = true
 mail-auth.workspace = true
 mail-parser.workspace = true
+mimalloc.workspace = true
 tokio.workspace = true
 futures.workspace = true
 httparse = "1"

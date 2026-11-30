@@ -1564,15 +1564,20 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
         .iter()
         .all(|record| record.kind == KIND_MESSAGE)
     {
-        let mut catalog = context.catalog.write();
-        let mut changes = context.changes.write();
         let mut messages = Vec::with_capacity(job.batch.records.len());
-        for (record_index, record) in job.batch.records.iter().enumerate() {
+        for record_index in 0..job.batch.records.len() {
             let message = job
                 .decoded_messages
                 .get(record_index)
                 .and_then(Option::as_ref)
                 .ok_or_else(|| StoreError::corrupt("message was not decoded"))?;
+            messages.push(message);
+        }
+        index.insert_many(&messages);
+        let mut catalog = context.catalog.write();
+        let mut changes = context.changes.write();
+        for (record_index, record) in job.batch.records.iter().enumerate() {
+            let message = messages[record_index];
             push_change(&mut changes, ChangeEntry::from_message(job.seq, message));
             catalog.insert(
                 record.key.clone(),
@@ -1583,9 +1588,7 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                     record_index,
                 },
             );
-            messages.push(message);
         }
-        index.insert_many(&messages);
         return Ok(());
     }
     let mut catalog = context.catalog.write();

@@ -2,7 +2,7 @@ use parking_lot::RwLock;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 use rust_stemmers::{Algorithm, Stemmer};
@@ -195,13 +195,13 @@ struct Posting {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Postings {
-    shards: Vec<HashMap<String, Vec<Posting>>>,
+    shards: Vec<ahash::AHashMap<String, Vec<Posting>>>,
 }
 
 impl Default for Postings {
     fn default() -> Self {
         Self {
-            shards: (0..16).map(|_| HashMap::new()).collect(),
+            shards: (0..16).map(|_| ahash::AHashMap::new()).collect(),
         }
     }
 }
@@ -240,7 +240,7 @@ struct Slot {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchIndex {
     slots: Vec<Slot>,
-    by_id: HashMap<String, u32>,
+    by_id: ahash::AHashMap<String, u32>,
     subject_terms: Postings,
     body_terms: Postings,
     from_terms: Postings,
@@ -346,7 +346,7 @@ impl SearchIndex {
             return Vec::new();
         }
         let mut constraints: Vec<HashSet<u32>> = Vec::new();
-        let mut scored_terms: Vec<(TermSource, String)> = Vec::new();
+        let mut scored_terms: Vec<(TermSource, Arc<str>)> = Vec::new();
 
         if let Some(text) = query.text.as_deref() {
             for term in tokenize(text) {
@@ -547,13 +547,13 @@ fn df_for(source: TermSource, index: &SearchIndex, term: &str) -> usize {
     }
 }
 
-fn add_terms(target: &mut Postings, doc_id: u32, tokens: &mut [String]) {
+fn add_terms(target: &mut Postings, doc_id: u32, tokens: &mut [Arc<str>]) {
     tokens.sort_unstable();
     let mut index = 0;
     while index < tokens.len() {
-        let term = tokens[index].as_str();
+        let term = tokens[index].as_ref();
         let mut end = index + 1;
-        while end < tokens.len() && tokens[end] == term {
+        while end < tokens.len() && tokens[end].as_ref() == term {
             end += 1;
         }
         target.push(
@@ -590,15 +590,15 @@ fn collect_docs(map: &Postings, term: &str, out: &mut HashSet<u32>) {
     }
 }
 
-fn make_snippet(doc: &Doc, terms: &[(TermSource, String)]) -> String {
+fn make_snippet(doc: &Doc, terms: &[(TermSource, Arc<str>)]) -> String {
     let lower_subject = doc.subject.to_lowercase();
     let lower_body = doc.body.to_lowercase();
     let needle = terms.iter().find_map(|(source, term)| match source {
         TermSource::Subject => lower_subject
-            .contains(term.as_str())
-            .then_some(term.as_str()),
+            .contains(term.as_ref())
+            .then_some(term.as_ref()),
         TermSource::Body | TermSource::Text => {
-            lower_body.contains(term.as_str()).then_some(term.as_str())
+            lower_body.contains(term.as_ref()).then_some(term.as_ref())
         }
         TermSource::From => None,
     });
@@ -639,7 +639,7 @@ fn char_to_byte(value: &str, char_index: usize) -> usize {
         .unwrap_or(value.len())
 }
 
-fn tokenize(value: &str) -> Vec<String> {
+fn tokenize(value: &str) -> Vec<Arc<str>> {
     let mut result = Vec::new();
     if value.is_ascii() {
         for word in value.split(|character: char| {
@@ -655,7 +655,7 @@ fn tokenize(value: &str) -> Vec<String> {
     result
 }
 
-fn push_token(word: &str, result: &mut Vec<String>) {
+fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
     let lower: Cow<'_, str> = if word.is_ascii() {
         if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
             Cow::Owned(word.to_ascii_lowercase())
@@ -677,35 +677,35 @@ fn push_token(word: &str, result: &mut Vec<String>) {
     }
 }
 
-fn stem_cached(token: &str, cyrillic: bool) -> String {
+fn stem_cached(token: &str, cyrillic: bool) -> Arc<str> {
     thread_local! {
-        static ENGLISH: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-        static RUSSIAN: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        static ENGLISH: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
+        static RUSSIAN: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
     }
     if cyrillic {
         RUSSIAN.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(value) = cache.get(token) {
-                return value.clone();
+                return Arc::clone(value);
             }
-            let value = russian_stemmer().stem(token).into_owned();
+            let value: Arc<str> = Arc::from(russian_stemmer().stem(token).into_owned());
             if cache.len() > 100_000 {
                 cache.clear();
             }
-            cache.insert(token.to_string(), value.clone());
+            cache.insert(token.to_string(), Arc::clone(&value));
             value
         })
     } else {
         ENGLISH.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(value) = cache.get(token) {
-                return value.clone();
+                return Arc::clone(value);
             }
-            let value = english_stemmer().stem(token).into_owned();
+            let value: Arc<str> = Arc::from(english_stemmer().stem(token).into_owned());
             if cache.len() > 100_000 {
                 cache.clear();
             }
-            cache.insert(token.to_string(), value.clone());
+            cache.insert(token.to_string(), Arc::clone(&value));
             value
         })
     }
