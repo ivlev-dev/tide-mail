@@ -398,8 +398,14 @@ impl rustls::client::danger::ServerCertVerifier for DaneVerifier {
 }
 
 pub fn client_config(records: &[DaneRecord]) -> Result<rustls::ClientConfig, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    static ROOTS: std::sync::OnceLock<rustls::RootCertStore> = std::sync::OnceLock::new();
+    let roots = ROOTS
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            roots
+        })
+        .clone();
     if records.is_empty() {
         return Ok(rustls::ClientConfig::builder()
             .with_root_certificates(roots)

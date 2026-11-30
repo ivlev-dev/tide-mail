@@ -15,6 +15,7 @@ pub const KIND_META: u16 = 5;
 pub const KIND_NOTE: u16 = 6;
 
 pub const RECORD_FLAG_ZSTD: u32 = 1 << 0;
+pub const RECORD_FLAG_NO_COMPRESS: u32 = 1 << 1;
 
 const ZSTD_THRESHOLD: usize = 1024;
 const ZSTD_MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
@@ -39,6 +40,12 @@ impl Record {
 
     pub fn message(key: impl Into<String>, payload: Vec<u8>) -> Self {
         Self::new(KIND_MESSAGE, key, payload)
+    }
+
+    pub fn meta_uncompressed(key: impl Into<String>, payload: Vec<u8>) -> Self {
+        let mut record = Self::new(KIND_META, key, payload);
+        record.flags |= RECORD_FLAG_NO_COMPRESS;
+        record
     }
 
     pub fn delete(key: impl Into<String>) -> Self {
@@ -296,7 +303,7 @@ pub fn decode_record_at(bytes: &[u8], record_index: usize) -> Result<Record, Sto
 fn encode_record(record: &Record, out: &mut Vec<u8>) -> Result<(), StoreError> {
     let mut flags = record.flags;
     let mut payload = record.payload.clone();
-    if payload.len() >= ZSTD_THRESHOLD {
+    if record.flags & RECORD_FLAG_NO_COMPRESS == 0 && payload.len() >= ZSTD_THRESHOLD {
         let compressed = zstd::bulk::compress(&payload, 3)
             .map_err(|err| StoreError::invalid_batch(format!("zstd compress: {err}")))?;
         if compressed.len() + 32 < payload.len() {

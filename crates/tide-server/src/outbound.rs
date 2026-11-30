@@ -2,9 +2,9 @@ use std::fs;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
+use crossbeam_channel::{Sender, unbounded};
 use hickory_resolver::Resolver;
 use mail_auth::MessageAuthenticator;
 use rustls::pki_types::ServerName;
@@ -76,9 +76,8 @@ impl OutboundQueue {
     ) -> Arc<Self> {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
-        let (tx, rx) = channel::<OutboundJob>();
+        let (tx, rx) = unbounded::<OutboundJob>();
         let workdir = dir.clone();
-        let sender = tx.clone();
         let policy = Arc::clone(&mta_sts);
         let mut initial = Vec::new();
         for entry in fs::read_dir(&workdir).into_iter().flatten().flatten() {
@@ -92,41 +91,39 @@ impl OutboundQueue {
                 }
             }
         }
-        std::thread::Builder::new()
-            .name("tide-outbound".into())
-            .spawn(move || {
-                for job in initial {
-                    deliver_with_retry(
-                        &hostname,
-                        dkim.as_ref(),
-                        tls,
-                        dsn_enabled,
-                        &workdir,
-                        &sender,
-                        &policy,
-                        dane,
-                        reports.as_ref(),
-                        authenticator.as_ref(),
-                        &job,
-                    );
-                }
-                while let Ok(job) = rx.recv() {
-                    deliver_with_retry(
-                        &hostname,
-                        dkim.as_ref(),
-                        tls,
-                        dsn_enabled,
-                        &workdir,
-                        &sender,
-                        &policy,
-                        dane,
-                        reports.as_ref(),
-                        authenticator.as_ref(),
-                        &job,
-                    );
-                }
-            })
-            .expect("outbound worker");
+        for job in initial {
+            let _ = tx.send(job);
+        }
+        for index in 0..4 {
+            let rx = rx.clone();
+            let sender = tx.clone();
+            let hostname = hostname.clone();
+            let dkim = dkim.clone();
+            let policy = Arc::clone(&policy);
+            let reports = reports.clone();
+            let authenticator = authenticator.clone();
+            let workdir = workdir.clone();
+            std::thread::Builder::new()
+                .name(format!("tide-outbound-{index}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        deliver_with_retry(
+                            &hostname,
+                            dkim.as_ref(),
+                            tls,
+                            dsn_enabled,
+                            &workdir,
+                            &sender,
+                            &policy,
+                            dane,
+                            reports.as_ref(),
+                            authenticator.as_ref(),
+                            &job,
+                        );
+                    }
+                })
+                .expect("outbound worker");
+        }
         Arc::new(Self { tx, dir })
     }
 

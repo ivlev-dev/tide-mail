@@ -210,6 +210,7 @@ struct ApplyJob {
 
 enum ApplyCommand {
     Job(ApplyJob),
+    Barrier(futures_channel::oneshot::Sender<()>),
     Shutdown,
 }
 
@@ -266,6 +267,18 @@ impl ApplyHandle {
                 decoded_messages,
                 reply,
             }))
+            .map_err(|_| StoreError::Internal("apply worker stopped".into()))
+    }
+}
+
+impl ApplyHandle {
+    async fn barrier(&self) -> Result<(), StoreError> {
+        let (reply, receiver) = futures_channel::oneshot::channel();
+        self.tx
+            .send(ApplyCommand::Barrier(reply))
+            .map_err(|_| StoreError::Internal("apply worker stopped".into()))?;
+        receiver
+            .await
             .map_err(|_| StoreError::Internal("apply worker stopped".into()))
     }
 }
@@ -397,26 +410,22 @@ impl Db {
             })
             .unwrap_or_default();
 
-        let index = snapshot
-            .as_ref()
-            .map(|snapshot| ShardedIndex::from_snapshot(snapshot.index.clone()))
-            .unwrap_or_else(|| ShardedIndex::new(16));
-        let mut catalog = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.catalog.clone())
-            .unwrap_or_default();
-        let mut changes = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.changes.clone())
-            .unwrap_or_default();
-        let mut folders = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.folders.clone())
-            .unwrap_or_default();
-        let mut blob_refs = snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.blob_refs.clone())
-            .unwrap_or_default();
+        let (index, mut catalog, mut changes, mut folders, mut blob_refs) = match snapshot {
+            Some(snapshot) => (
+                ShardedIndex::from_snapshot(snapshot.index),
+                snapshot.catalog,
+                snapshot.changes,
+                snapshot.folders,
+                snapshot.blob_refs,
+            ),
+            None => (
+                ShardedIndex::new(16),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+            ),
+        };
         let mut lanes = Vec::with_capacity(superblock.lane_count as usize);
         let mut lane_seqs = HashMap::new();
         let mut init_ring = io_uring::IoUring::new(8).map_err(StoreError::Io)?;
@@ -1206,6 +1215,7 @@ impl Db {
     }
 
     async fn snapshot_locked(&self) -> Result<(), StoreError> {
+        self.state().apply.barrier().await?;
         let mut positions = Vec::new();
         for lane_id in FIRST_DATA_LANE..self.state().superblock.lane_count {
             let lane = &self.state().lanes[lane_id as usize];
@@ -1231,8 +1241,7 @@ impl Db {
         let chunk_count = bytes.len().div_ceil(SNAPSHOT_CHUNK_SIZE).max(1) as u32;
         for (index, chunk) in bytes.chunks(SNAPSHOT_CHUNK_SIZE).enumerate() {
             index_lane
-                .append(Arc::new(NewBatch::single(Record::new(
-                    KIND_META,
+                .append(Arc::new(NewBatch::single(Record::meta_uncompressed(
                     format!("snap:{id}:{index}"),
                     chunk.to_vec(),
                 ))))
@@ -1252,8 +1261,7 @@ impl Db {
                 .collect(),
         };
         index_lane
-            .append(Arc::new(NewBatch::single(Record::new(
-                KIND_META,
+            .append(Arc::new(NewBatch::single(Record::meta_uncompressed(
                 format!("snap:{id}"),
                 manifest.encode()?,
             ))))
@@ -1340,6 +1348,22 @@ impl Db {
                 new_db.append_message_with_blobs(message).await?;
             }
         }
+        let folders = old.folders.read().clone();
+        for (account_id, account_folders) in folders {
+            for folder in account_folders.values() {
+                let record = FolderRecord::create(&account_id, &folder.name, &folder.role);
+                new_db
+                    .append_batch(
+                        &account_id,
+                        NewBatch::single(Record::new(
+                            KIND_META,
+                            format!("folder:{}", folder.name),
+                            record.encode()?,
+                        )),
+                    )
+                    .await?;
+            }
+        }
         new_db.flush().await?;
         drop(new_db);
         std::fs::rename(&temp, &path)?;
@@ -1411,6 +1435,10 @@ fn run_apply_worker(
             ApplyCommand::Job(job) => {
                 pending.entry(job.lane_id).or_default().insert(job.seq, job);
                 process_apply_ready(&context, &mut next_seqs, &mut pending);
+            }
+            ApplyCommand::Barrier(reply) => {
+                process_apply_ready(&context, &mut next_seqs, &mut pending);
+                let _ = reply.send(());
             }
             ApplyCommand::Shutdown => break,
         }
@@ -2170,11 +2198,17 @@ mod tests {
         }
         futures::executor::block_on(db.delete_message("m0")).unwrap();
         futures::executor::block_on(db.update_flags("m1", tide_core::flags::SEEN)).unwrap();
+        futures::executor::block_on(db.create_folder("alice", "Work")).unwrap();
         futures::executor::block_on(db.flush()).unwrap();
         let stats = futures::executor::block_on(db.compact()).unwrap();
         assert_eq!(stats.messages, 19);
         assert!(db.get_message("m0").unwrap().is_none());
         assert!(db.get_message("m1").unwrap().unwrap().is_read());
+        assert!(
+            db.list_folders("alice")
+                .iter()
+                .any(|folder| folder.name == "Work")
+        );
         db.append_message_blocking(message("m-new", "alice", "After compact", "body"))
             .unwrap();
         assert_eq!(db.index_size(), 20);

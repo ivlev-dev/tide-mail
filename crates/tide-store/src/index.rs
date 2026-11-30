@@ -1,7 +1,7 @@
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use rust_stemmers::{Algorithm, Stemmer};
@@ -369,13 +369,13 @@ impl SearchIndex {
             return Vec::new();
         }
         let mut constraints: Vec<HashSet<u32>> = Vec::new();
-        let mut scored_terms: Vec<(TermSource, Arc<str>)> = Vec::new();
+        let mut scored_terms: Vec<(TermSource, String)> = Vec::new();
 
         if let Some(text) = query.text.as_deref() {
             for term in tokenize(text) {
                 let mut docs = HashSet::new();
-                collect_docs(&self.subject_terms, term.as_ref(), &mut docs);
-                collect_docs(&self.body_terms, term.as_ref(), &mut docs);
+                collect_docs(&self.subject_terms, &term, &mut docs);
+                collect_docs(&self.body_terms, &term, &mut docs);
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -385,7 +385,7 @@ impl SearchIndex {
         }
         if let Some(text) = query.subject.as_deref() {
             for term in tokenize(text) {
-                let docs = docs_for(&self.subject_terms, term.as_ref());
+                let docs = docs_for(&self.subject_terms, &term);
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -395,7 +395,7 @@ impl SearchIndex {
         }
         if let Some(text) = query.body.as_deref() {
             for term in tokenize(text) {
-                let docs = docs_for(&self.body_terms, term.as_ref());
+                let docs = docs_for(&self.body_terms, &term);
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -405,7 +405,7 @@ impl SearchIndex {
         }
         if let Some(text) = query.from.as_deref() {
             for term in tokenize(text) {
-                let docs = docs_for(&self.from_terms, term.as_ref());
+                let docs = docs_for(&self.from_terms, &term);
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -444,7 +444,7 @@ impl SearchIndex {
         let scored_terms = scored_terms
             .iter()
             .map(|(source, term)| {
-                let df = df_for(*source, self, term.as_ref()).max(1) as f64;
+                let df = df_for(*source, self, term).max(1) as f64;
                 let idf = ((self.active_docs as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
                 (*source, term.clone(), idf)
             })
@@ -473,19 +473,14 @@ impl SearchIndex {
                 let mut value = 0.0;
                 for (source, term, idf) in &scored_terms {
                     let (term_frequency, weight) = match source {
-                        TermSource::Subject => (
-                            tf(&self.subject_terms, term.as_ref(), doc_id),
-                            SUBJECT_WEIGHT,
-                        ),
-                        TermSource::Body => {
-                            (tf(&self.body_terms, term.as_ref(), doc_id), BODY_WEIGHT)
+                        TermSource::Subject => {
+                            (tf(&self.subject_terms, term, doc_id), SUBJECT_WEIGHT)
                         }
-                        TermSource::From => {
-                            (tf(&self.from_terms, term.as_ref(), doc_id), FROM_WEIGHT)
-                        }
+                        TermSource::Body => (tf(&self.body_terms, term, doc_id), BODY_WEIGHT),
+                        TermSource::From => (tf(&self.from_terms, term, doc_id), FROM_WEIGHT),
                         TermSource::Text => (
-                            tf(&self.subject_terms, term.as_ref(), doc_id)
-                                + tf(&self.body_terms, term.as_ref(), doc_id),
+                            tf(&self.subject_terms, term, doc_id)
+                                + tf(&self.body_terms, term, doc_id),
                             1.0,
                         ),
                     };
@@ -575,10 +570,10 @@ fn df_for(source: TermSource, index: &SearchIndex, term: &str) -> usize {
     }
 }
 
-fn add_terms(target: &mut Postings, doc_id: u32, tokens: &[Arc<str>]) {
+fn add_terms(target: &mut Postings, doc_id: u32, tokens: &[String]) {
     let mut counts: HashMap<&str, u32> = HashMap::new();
     for token in tokens {
-        *counts.entry(token.as_ref()).or_insert(0) += 1;
+        *counts.entry(token.as_str()).or_insert(0) += 1;
     }
     for (term, tf) in counts {
         target.push(term, Posting { doc: doc_id, tf });
@@ -608,15 +603,15 @@ fn collect_docs(map: &Postings, term: &str, out: &mut HashSet<u32>) {
     }
 }
 
-fn make_snippet(doc: &Doc, terms: &[(TermSource, Arc<str>)]) -> String {
+fn make_snippet(doc: &Doc, terms: &[(TermSource, String)]) -> String {
     let lower_subject = doc.subject.to_lowercase();
     let lower_body = doc.body.to_lowercase();
     let needle = terms.iter().find_map(|(source, term)| match source {
         TermSource::Subject => lower_subject
-            .contains(term.as_ref())
-            .then_some(term.as_ref()),
+            .contains(term.as_str())
+            .then_some(term.as_str()),
         TermSource::Body | TermSource::Text => {
-            lower_body.contains(term.as_ref()).then_some(term.as_ref())
+            lower_body.contains(term.as_str()).then_some(term.as_str())
         }
         TermSource::From => None,
     });
@@ -657,7 +652,7 @@ fn char_to_byte(value: &str, char_index: usize) -> usize {
         .unwrap_or(value.len())
 }
 
-fn tokenize(value: &str) -> Vec<Arc<str>> {
+fn tokenize(value: &str) -> Vec<String> {
     let mut result = Vec::new();
     if value.is_ascii() {
         for word in value.split(|character: char| {
@@ -673,7 +668,7 @@ fn tokenize(value: &str) -> Vec<Arc<str>> {
     result
 }
 
-fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
+fn push_token(word: &str, result: &mut Vec<String>) {
     let lower = if word.is_ascii() {
         word.to_ascii_lowercase()
     } else {
@@ -691,35 +686,35 @@ fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
     }
 }
 
-fn stem_cached(token: &str, cyrillic: bool) -> Arc<str> {
+fn stem_cached(token: &str, cyrillic: bool) -> String {
     thread_local! {
-        static ENGLISH: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
-        static RUSSIAN: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
+        static ENGLISH: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        static RUSSIAN: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     }
     if cyrillic {
         RUSSIAN.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(value) = cache.get(token) {
-                return Arc::clone(value);
+                return value.clone();
             }
-            let value: Arc<str> = Arc::from(russian_stemmer().stem(token).into_owned());
+            let value = russian_stemmer().stem(token).into_owned();
             if cache.len() > 100_000 {
                 cache.clear();
             }
-            cache.insert(token.to_string(), Arc::clone(&value));
+            cache.insert(token.to_string(), value.clone());
             value
         })
     } else {
         ENGLISH.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(value) = cache.get(token) {
-                return Arc::clone(value);
+                return value.clone();
             }
-            let value: Arc<str> = Arc::from(english_stemmer().stem(token).into_owned());
+            let value = english_stemmer().stem(token).into_owned();
             if cache.len() > 100_000 {
                 cache.clear();
             }
-            cache.insert(token.to_string(), Arc::clone(&value));
+            cache.insert(token.to_string(), value.clone());
             value
         })
     }
