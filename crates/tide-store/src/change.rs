@@ -52,6 +52,27 @@ impl ChangeEntry {
         }
     }
 
+    pub fn from_meta(seq: u64, kind: u32, meta: &crate::index::DocMeta) -> Self {
+        Self {
+            seq,
+            kind,
+            message_id: meta.id.clone(),
+            account_id: meta.account_id.clone(),
+            mailbox: meta.mailbox.clone(),
+            thread_id: meta.thread_id.clone(),
+            message_id_header: meta.message_id_header.clone(),
+            subject: meta.subject.clone(),
+            from: meta.from.clone(),
+            to: meta.to.clone(),
+            cc: meta.cc.clone(),
+            date: meta.date,
+            flags: meta.flags,
+            size: meta.size,
+            snippet: meta.snippet.clone(),
+            deleted: kind == kind::DELETE,
+        }
+    }
+
     pub fn from_message(seq: u64, message: &Message) -> Self {
         Self {
             seq,

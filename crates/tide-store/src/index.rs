@@ -1,7 +1,7 @@
 use parking_lot::RwLock;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 use rust_stemmers::{Algorithm, Stemmer};
@@ -109,6 +109,7 @@ pub struct DocMeta {
     pub size: u64,
     pub date: i64,
     pub flags: u64,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +203,7 @@ impl Doc {
             size: self.size,
             date: self.date,
             flags: self.flags,
+            snippet: self.body.chars().take(160).collect(),
         }
     }
 }
@@ -240,10 +242,12 @@ impl Postings {
     }
 
     fn push(&mut self, term: &str, posting: Posting) {
-        self.shards[Self::shard(term)]
-            .entry(term.to_string())
-            .or_default()
-            .push(posting);
+        let shard = &mut self.shards[Self::shard(term)];
+        if let Some(postings) = shard.get_mut(term) {
+            postings.push(posting);
+        } else {
+            shard.insert(term.to_string(), vec![posting]);
+        }
     }
 }
 
@@ -365,13 +369,13 @@ impl SearchIndex {
             return Vec::new();
         }
         let mut constraints: Vec<HashSet<u32>> = Vec::new();
-        let mut scored_terms: Vec<(TermSource, String)> = Vec::new();
+        let mut scored_terms: Vec<(TermSource, Arc<str>)> = Vec::new();
 
         if let Some(text) = query.text.as_deref() {
             for term in tokenize(text) {
                 let mut docs = HashSet::new();
-                collect_docs(&self.subject_terms, &term, &mut docs);
-                collect_docs(&self.body_terms, &term, &mut docs);
+                collect_docs(&self.subject_terms, term.as_ref(), &mut docs);
+                collect_docs(&self.body_terms, term.as_ref(), &mut docs);
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -381,7 +385,7 @@ impl SearchIndex {
         }
         if let Some(text) = query.subject.as_deref() {
             for term in tokenize(text) {
-                let docs = docs_for(&self.subject_terms, &term);
+                let docs = docs_for(&self.subject_terms, term.as_ref());
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -391,7 +395,7 @@ impl SearchIndex {
         }
         if let Some(text) = query.body.as_deref() {
             for term in tokenize(text) {
-                let docs = docs_for(&self.body_terms, &term);
+                let docs = docs_for(&self.body_terms, term.as_ref());
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -401,7 +405,7 @@ impl SearchIndex {
         }
         if let Some(text) = query.from.as_deref() {
             for term in tokenize(text) {
-                let docs = docs_for(&self.from_terms, &term);
+                let docs = docs_for(&self.from_terms, term.as_ref());
                 if docs.is_empty() {
                     return Vec::new();
                 }
@@ -440,7 +444,7 @@ impl SearchIndex {
         let scored_terms = scored_terms
             .iter()
             .map(|(source, term)| {
-                let df = df_for(*source, self, term).max(1) as f64;
+                let df = df_for(*source, self, term.as_ref()).max(1) as f64;
                 let idf = ((self.active_docs as f64 - df + 0.5) / (df + 0.5) + 1.0).ln();
                 (*source, term.clone(), idf)
             })
@@ -469,14 +473,19 @@ impl SearchIndex {
                 let mut value = 0.0;
                 for (source, term, idf) in &scored_terms {
                     let (term_frequency, weight) = match source {
-                        TermSource::Subject => {
-                            (tf(&self.subject_terms, term, doc_id), SUBJECT_WEIGHT)
+                        TermSource::Subject => (
+                            tf(&self.subject_terms, term.as_ref(), doc_id),
+                            SUBJECT_WEIGHT,
+                        ),
+                        TermSource::Body => {
+                            (tf(&self.body_terms, term.as_ref(), doc_id), BODY_WEIGHT)
                         }
-                        TermSource::Body => (tf(&self.body_terms, term, doc_id), BODY_WEIGHT),
-                        TermSource::From => (tf(&self.from_terms, term, doc_id), FROM_WEIGHT),
+                        TermSource::From => {
+                            (tf(&self.from_terms, term.as_ref(), doc_id), FROM_WEIGHT)
+                        }
                         TermSource::Text => (
-                            tf(&self.subject_terms, term, doc_id)
-                                + tf(&self.body_terms, term, doc_id),
+                            tf(&self.subject_terms, term.as_ref(), doc_id)
+                                + tf(&self.body_terms, term.as_ref(), doc_id),
                             1.0,
                         ),
                     };
@@ -566,10 +575,10 @@ fn df_for(source: TermSource, index: &SearchIndex, term: &str) -> usize {
     }
 }
 
-fn add_terms(target: &mut Postings, doc_id: u32, tokens: &[String]) {
+fn add_terms(target: &mut Postings, doc_id: u32, tokens: &[Arc<str>]) {
     let mut counts: HashMap<&str, u32> = HashMap::new();
     for token in tokens {
-        *counts.entry(token.as_str()).or_insert(0) += 1;
+        *counts.entry(token.as_ref()).or_insert(0) += 1;
     }
     for (term, tf) in counts {
         target.push(term, Posting { doc: doc_id, tf });
@@ -599,28 +608,22 @@ fn collect_docs(map: &Postings, term: &str, out: &mut HashSet<u32>) {
     }
 }
 
-fn make_snippet(doc: &Doc, terms: &[(TermSource, String)]) -> String {
+fn make_snippet(doc: &Doc, terms: &[(TermSource, Arc<str>)]) -> String {
+    let lower_subject = doc.subject.to_lowercase();
+    let lower_body = doc.body.to_lowercase();
     let needle = terms.iter().find_map(|(source, term)| match source {
-        TermSource::Subject => {
-            if doc.subject.to_lowercase().contains(term) {
-                Some(term.as_str())
-            } else {
-                None
-            }
-        }
+        TermSource::Subject => lower_subject
+            .contains(term.as_ref())
+            .then_some(term.as_ref()),
         TermSource::Body | TermSource::Text => {
-            if doc.body.to_lowercase().contains(term) {
-                Some(term.as_str())
-            } else {
-                None
-            }
+            lower_body.contains(term.as_ref()).then_some(term.as_ref())
         }
         TermSource::From => None,
     });
     let Some(needle) = needle else {
         return truncate_chars(&doc.body, 180);
     };
-    let lower = doc.body.to_lowercase();
+    let lower = lower_body;
     let Some(byte_pos) = lower.find(needle) else {
         return truncate_chars(&doc.body, 180);
     };
@@ -654,7 +657,7 @@ fn char_to_byte(value: &str, char_index: usize) -> usize {
         .unwrap_or(value.len())
 }
 
-fn tokenize(value: &str) -> Vec<String> {
+fn tokenize(value: &str) -> Vec<Arc<str>> {
     let mut result = Vec::new();
     if value.is_ascii() {
         for word in value.split(|character: char| {
@@ -670,7 +673,7 @@ fn tokenize(value: &str) -> Vec<String> {
     result
 }
 
-fn push_token(word: &str, result: &mut Vec<String>) {
+fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
     let lower = if word.is_ascii() {
         word.to_ascii_lowercase()
     } else {
@@ -688,35 +691,35 @@ fn push_token(word: &str, result: &mut Vec<String>) {
     }
 }
 
-fn stem_cached(token: &str, cyrillic: bool) -> String {
+fn stem_cached(token: &str, cyrillic: bool) -> Arc<str> {
     thread_local! {
-        static ENGLISH: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-        static RUSSIAN: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+        static ENGLISH: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
+        static RUSSIAN: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
     }
     if cyrillic {
         RUSSIAN.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(value) = cache.get(token) {
-                return value.clone();
+                return Arc::clone(value);
             }
-            let value = russian_stemmer().stem(token).into_owned();
+            let value: Arc<str> = Arc::from(russian_stemmer().stem(token).into_owned());
             if cache.len() > 100_000 {
                 cache.clear();
             }
-            cache.insert(token.to_string(), value.clone());
+            cache.insert(token.to_string(), Arc::clone(&value));
             value
         })
     } else {
         ENGLISH.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(value) = cache.get(token) {
-                return value.clone();
+                return Arc::clone(value);
             }
-            let value = english_stemmer().stem(token).into_owned();
+            let value: Arc<str> = Arc::from(english_stemmer().stem(token).into_owned());
             if cache.len() > 100_000 {
                 cache.clear();
             }
-            cache.insert(token.to_string(), value.clone());
+            cache.insert(token.to_string(), Arc::clone(&value));
             value
         })
     }
@@ -938,6 +941,8 @@ pub struct ShardedIndexSnapshot {
 
 pub struct ShardedIndex {
     shards: Vec<RwLock<SearchIndex>>,
+    caches: Vec<RwLock<HashMap<SearchQuery, CachedSearch>>>,
+    versions: Vec<std::sync::atomic::AtomicU64>,
     cache: RwLock<HashMap<SearchQuery, CachedSearch>>,
     version: std::sync::atomic::AtomicU64,
 }
@@ -956,9 +961,14 @@ impl Default for ShardedIndex {
 
 impl ShardedIndex {
     pub fn new(shards: usize) -> Self {
+        let shards = shards.max(1);
         Self {
-            shards: (0..shards.max(1))
+            shards: (0..shards)
                 .map(|_| RwLock::new(SearchIndex::new()))
+                .collect(),
+            caches: (0..shards).map(|_| RwLock::new(HashMap::new())).collect(),
+            versions: (0..shards)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             cache: RwLock::new(HashMap::new()),
             version: std::sync::atomic::AtomicU64::new(0),
@@ -970,9 +980,19 @@ impl ShardedIndex {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn invalidate_shard(&self, shard: usize) {
+        self.versions[shard].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.invalidate();
+    }
+
     pub fn from_snapshot(snapshot: ShardedIndexSnapshot) -> Self {
+        let shards = snapshot.shards.len().max(1);
         Self {
             shards: snapshot.shards.into_iter().map(RwLock::new).collect(),
+            caches: (0..shards).map(|_| RwLock::new(HashMap::new())).collect(),
+            versions: (0..shards)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             cache: RwLock::new(HashMap::new()),
             version: std::sync::atomic::AtomicU64::new(0),
         }
@@ -1006,20 +1026,20 @@ impl ShardedIndex {
     pub fn insert(&self, message: &Message) {
         let shard = self.shard_for(&message.account_id);
         self.shards[shard].write().insert(message);
-        self.invalidate();
+        self.invalidate_shard(shard);
     }
 
     pub fn delete(&self, id: &str) {
         if let Some(shard) = self.find_shard(id) {
             self.shards[shard].write().delete(id);
-            self.invalidate();
+            self.invalidate_shard(shard);
         }
     }
 
     pub fn update_flags(&self, id: &str, flags: u64) {
         if let Some(shard) = self.find_shard(id) {
             self.shards[shard].write().update_flags(id, flags);
-            self.invalidate();
+            self.invalidate_shard(shard);
         }
     }
 
@@ -1032,7 +1052,7 @@ impl ShardedIndex {
             self.shards[target]
                 .write()
                 .move_message(id, account_id, mailbox);
-            self.invalidate();
+            self.invalidate_shard(target);
             return;
         }
         let doc = self.shards[old_shard].read().get(id).cloned();
@@ -1041,7 +1061,8 @@ impl ShardedIndex {
             doc.account_id = account_id.to_string();
             doc.mailbox = mailbox.to_string();
             self.shards[target].write().insert_doc(doc);
-            self.invalidate();
+            self.invalidate_shard(old_shard);
+            self.invalidate_shard(target);
         }
     }
 
@@ -1098,8 +1119,8 @@ impl ShardedIndex {
             for message in messages {
                 index.insert(message);
             }
+            self.invalidate_shard(shard);
         }
-        self.invalidate();
     }
 
     pub fn docs_for_account(&self, account_id: &str) -> Vec<Doc> {
@@ -1121,6 +1142,28 @@ impl ShardedIndex {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {
+        if let Some(account) = &query.account_id {
+            let shard = self.shard_for(account);
+            let version = self.versions[shard].load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(cached) = self.caches[shard].read().get(query) {
+                if cached.version == version {
+                    return cached.hits.clone();
+                }
+            }
+            let hits = self.shards[shard].read().search(query);
+            let mut cache = self.caches[shard].write();
+            if cache.len() > 128 {
+                cache.clear();
+            }
+            cache.insert(
+                query.clone(),
+                CachedSearch {
+                    version,
+                    hits: hits.clone(),
+                },
+            );
+            return hits;
+        }
         let version = self.version.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(cached) = self.cache.read().get(query) {
             if cached.version == version {
@@ -1143,9 +1186,6 @@ impl ShardedIndex {
     }
 
     fn search_uncached(&self, query: &SearchQuery) -> Vec<SearchHit> {
-        if let Some(account) = &query.account_id {
-            return self.shards[self.shard_for(account)].read().search(query);
-        }
         let limit = query.limit.clamp(1, MAX_LIMIT);
         let mut hits = self
             .shards

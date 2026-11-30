@@ -878,10 +878,10 @@ impl Db {
         }
         let record = decode_record_at(&self.state().mmap[start..end], location.record_index)?;
         let mut message = Message::decode(&record.payload)?;
-        if let Some(doc) = self.state().index.get(id) {
-            message.flags = doc.flags;
-            message.account_id = doc.account_id.clone();
-            message.mailbox = doc.mailbox.clone();
+        if let Some(meta) = self.state().index.get_meta(id) {
+            message.flags = meta.flags;
+            message.account_id = meta.account_id;
+            message.mailbox = meta.mailbox;
         }
         Ok(Some(message))
     }
@@ -1450,16 +1450,14 @@ fn process_apply_ready(
 
 fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
     let index = &*context.index;
-    let mut catalog = context.catalog.write();
-    let mut changes = context.changes.write();
-    let mut folders = context.folders.write();
-    let mut blob_refs = context.blob_refs.write();
     if job
         .batch
         .records
         .iter()
         .all(|record| record.kind == KIND_MESSAGE)
     {
+        let mut catalog = context.catalog.write();
+        let mut changes = context.changes.write();
         let mut messages = Vec::with_capacity(job.batch.records.len());
         for (record_index, record) in job.batch.records.iter().enumerate() {
             let message = job
@@ -1482,6 +1480,10 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
         index.insert_many(&messages);
         return Ok(());
     }
+    let mut catalog = context.catalog.write();
+    let mut changes = context.changes.write();
+    let mut folders = context.folders.write();
+    let mut blob_refs = context.blob_refs.write();
     for (record_index, record) in job.batch.records.iter().enumerate() {
         match record.kind {
             KIND_MESSAGE => {
@@ -1503,10 +1505,10 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                 );
             }
             KIND_DELETE => {
-                if let Some(doc) = index.get(&record.key) {
+                if let Some(meta) = index.get_meta(&record.key) {
                     push_change(
                         &mut changes,
-                        ChangeEntry::from_doc(job.seq, change_kind::DELETE, &doc),
+                        ChangeEntry::from_meta(job.seq, change_kind::DELETE, &meta),
                     );
                 }
                 index.delete(&record.key);
@@ -1516,8 +1518,8 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
             KIND_FLAGS => {
                 if let Some(flags) = decode_flags(&record.payload) {
                     index.update_flags(&record.key, flags);
-                    if let Some(doc) = index.get(&record.key) {
-                        let mut entry = ChangeEntry::from_doc(job.seq, change_kind::FLAGS, &doc);
+                    if let Some(meta) = index.get_meta(&record.key) {
+                        let mut entry = ChangeEntry::from_meta(job.seq, change_kind::FLAGS, &meta);
                         entry.flags = flags;
                         push_change(&mut changes, entry);
                     }
@@ -1526,8 +1528,8 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
             KIND_MOVE => {
                 let payload = MovePayload::decode(&record.payload)?;
                 index.move_message(&record.key, &payload.account_id, &payload.mailbox);
-                if let Some(doc) = index.get(&record.key) {
-                    let mut entry = ChangeEntry::from_doc(job.seq, change_kind::MOVE, &doc);
+                if let Some(meta) = index.get_meta(&record.key) {
+                    let mut entry = ChangeEntry::from_meta(job.seq, change_kind::MOVE, &meta);
                     entry.mailbox = payload.mailbox.clone();
                     push_change(&mut changes, entry);
                 }
@@ -1733,10 +1735,10 @@ fn apply_batch_to_maps(
                 );
             }
             KIND_DELETE => {
-                if let Some(doc) = index.get(&record.key) {
+                if let Some(meta) = index.get_meta(&record.key) {
                     push_change(
                         changes,
-                        ChangeEntry::from_doc(seq, change_kind::DELETE, &doc),
+                        ChangeEntry::from_meta(seq, change_kind::DELETE, &meta),
                     );
                 }
                 index.delete(&record.key);
@@ -1746,8 +1748,8 @@ fn apply_batch_to_maps(
             KIND_FLAGS => {
                 if let Some(flags) = decode_flags(&record.payload) {
                     index.update_flags(&record.key, flags);
-                    if let Some(doc) = index.get(&record.key) {
-                        let mut entry = ChangeEntry::from_doc(seq, change_kind::FLAGS, &doc);
+                    if let Some(meta) = index.get_meta(&record.key) {
+                        let mut entry = ChangeEntry::from_meta(seq, change_kind::FLAGS, &meta);
                         entry.flags = flags;
                         push_change(changes, entry);
                     }
@@ -1756,8 +1758,8 @@ fn apply_batch_to_maps(
             KIND_MOVE => {
                 let payload = MovePayload::decode(&record.payload)?;
                 index.move_message(&record.key, &payload.account_id, &payload.mailbox);
-                if let Some(doc) = index.get(&record.key) {
-                    let mut entry = ChangeEntry::from_doc(seq, change_kind::MOVE, &doc);
+                if let Some(meta) = index.get_meta(&record.key) {
+                    let mut entry = ChangeEntry::from_meta(seq, change_kind::MOVE, &meta);
                     entry.mailbox = payload.mailbox.clone();
                     push_change(changes, entry);
                 }
