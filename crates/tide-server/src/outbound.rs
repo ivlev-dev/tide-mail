@@ -711,6 +711,123 @@ fn headers_need_smtputf8(raw: &[u8]) -> bool {
     raw[..end].iter().any(|byte| *byte >= 0x80)
 }
 
+fn downgrade_headers(raw: &[u8]) -> Option<Vec<u8>> {
+    let (header_end, separator) =
+        if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            (position, "\r\n\r\n")
+        } else if let Some(position) = raw.windows(2).position(|window| window == b"\n\n") {
+            (position, "\n\n")
+        } else {
+            (raw.len(), "")
+        };
+    let headers = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let newline = if headers.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::new();
+    for line in headers.split(newline) {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !line.is_ascii() {
+                return None;
+            }
+            out.push_str(line);
+            out.push_str(newline);
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            out.push_str(line);
+            out.push_str(newline);
+            continue;
+        };
+        if value.is_ascii() {
+            out.push_str(line);
+            out.push_str(newline);
+            continue;
+        }
+        let encoded = encode_header_value(name, value.trim())?;
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(&encoded);
+        out.push_str(newline);
+    }
+    let mut out = out.into_bytes();
+    out.extend_from_slice(separator.as_bytes());
+    out.extend_from_slice(&raw[header_end + separator.len()..]);
+    Some(out)
+}
+
+fn is_address_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "from"
+            | "to"
+            | "cc"
+            | "bcc"
+            | "reply-to"
+            | "sender"
+            | "resent-from"
+            | "resent-to"
+            | "resent-cc"
+            | "resent-bcc"
+            | "resent-sender"
+    )
+}
+
+fn encode_header_value(name: &str, value: &str) -> Option<String> {
+    if is_address_header(name) {
+        let mut parts = Vec::new();
+        for address in value.split(',') {
+            let address = address.trim();
+            if address.is_ascii() {
+                parts.push(address.to_string());
+                continue;
+            }
+            let (display, mailbox) = if let Some(open) = address.find('<') {
+                let close = address.rfind('>')?;
+                (&address[..open], &address[open..=close])
+            } else {
+                ("", address)
+            };
+            if !mailbox.is_ascii() {
+                return None;
+            }
+            if display.trim().is_empty() {
+                parts.push(mailbox.to_string());
+            } else {
+                parts.push(format!("{} {}", encode_words(display.trim()), mailbox));
+            }
+        }
+        Some(parts.join(", "))
+    } else {
+        Some(encode_words(value))
+    }
+}
+
+fn encode_words(value: &str) -> String {
+    use base64::Engine as _;
+    let mut words = Vec::new();
+    let mut chunk = String::new();
+    for character in value.chars() {
+        if chunk.len() + character.len_utf8() > 45 && !chunk.is_empty() {
+            words.push(format!(
+                "=?UTF-8?B?{}?=",
+                base64::engine::general_purpose::STANDARD.encode(chunk.as_bytes())
+            ));
+            chunk.clear();
+        }
+        chunk.push(character);
+    }
+    if !chunk.is_empty() {
+        words.push(format!(
+            "=?UTF-8?B?{}?=",
+            base64::engine::general_purpose::STANDARD.encode(chunk.as_bytes())
+        ));
+    }
+    words.join(" ")
+}
+
 fn send_with_client<S: std::io::Read + std::io::Write>(
     mut client: SmtpClient<S>,
     hostname: &str,
@@ -734,13 +851,20 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
         .lines
         .iter()
         .any(|line| line.eq_ignore_ascii_case("SMTPUTF8"));
-    let binary = raw.contains(&0);
+    let envelope_utf8 = !job.from.is_ascii() || !job.to.is_ascii();
+    let headers_utf8 = headers_need_smtputf8(raw);
+    if envelope_utf8 && !smtputf8 {
+        return Err("recipient does not support SMTPUTF8".into());
+    }
+    let mut message = raw.to_vec();
+    if headers_utf8 && !smtputf8 {
+        message = downgrade_headers(raw)
+            .ok_or_else(|| "message headers cannot be downgraded for SMTPUTF8".to_string())?;
+    }
+    let needs_smtputf8 = envelope_utf8 || (headers_utf8 && smtputf8);
+    let binary = message.contains(&0);
     if binary && !binarymime {
         return Err("recipient does not support BINARYMIME".into());
-    }
-    let needs_smtputf8 = !job.from.is_ascii() || !job.to.is_ascii() || headers_need_smtputf8(raw);
-    if needs_smtputf8 && !smtputf8 {
-        return Err("recipient does not support SMTPUTF8".into());
     }
     let mut mail = format!("MAIL FROM:<{}>", job.from);
     if needs_smtputf8 {
@@ -767,7 +891,7 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
     }
     if binary {
         mail.push_str(" BODY=BINARYMIME");
-    } else if eightbit && raw.iter().any(|byte| *byte >= 0x80) {
+    } else if eightbit && message.iter().any(|byte| *byte >= 0x80) {
         mail.push_str(" BODY=8BITMIME");
     }
     let reply = client.command(&mail).map_err(|error| error.to_string())?;
@@ -787,7 +911,7 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
     }
     if chunking {
         let reply = client
-            .send_bdat_chunk(raw.len(), true, raw)
+            .send_bdat_chunk(message.len(), true, &message)
             .map_err(|error| error.to_string())?;
         if reply.code != 250 {
             return Err(format!("BDAT rejected: {reply}"));
@@ -797,7 +921,9 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
         if reply.code != 354 {
             return Err(format!("DATA rejected: {reply}"));
         }
-        client.write_data(raw).map_err(|error| error.to_string())?;
+        client
+            .write_data(&message)
+            .map_err(|error| error.to_string())?;
         let reply = client.read_reply().map_err(|error| error.to_string())?;
         if reply.code != 250 {
             return Err(format!("message rejected: {reply}"));
@@ -908,5 +1034,21 @@ mod tests {
         assert!(!headers_need_smtputf8(
             "Subject: hi\r\n\r\nПривет".as_bytes()
         ));
+    }
+
+    #[test]
+    fn downgrades_utf8_headers() {
+        let raw = "From: Иван <ivan@example.com>\r\nSubject: Привет\r\n\r\nbody".as_bytes();
+        let downgraded = downgrade_headers(raw).unwrap();
+        let text = String::from_utf8(downgraded).unwrap();
+        assert!(text.contains("=?UTF-8?B?"));
+        assert!(text.contains("<ivan@example.com>"));
+        assert!(text.contains("\r\n\r\nbody"));
+    }
+
+    #[test]
+    fn rejects_non_ascii_envelope_in_headers() {
+        let raw = "To: ivan@пример.рф\r\nSubject: hi\r\n\r\nbody".as_bytes();
+        assert!(downgrade_headers(raw).is_none());
     }
 }

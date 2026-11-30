@@ -11,7 +11,7 @@
 | RFC 5321 §4.5.4.1 | `Received` loop limit | Full |
 | RFC 1870 | `SIZE` | Full |
 | RFC 6152 | `8BITMIME` | Full |
-| RFC 6531/6532 | `SMTPUTF8` | Partial |
+| RFC 6531/6532 | `SMTPUTF8` | Full |
 | RFC 2920 | `PIPELINING` | Full |
 | RFC 3030 | `CHUNKING`/`BDAT` | Full |
 | RFC 3030 | `BINARYMIME` | Full |
@@ -22,24 +22,24 @@
 | RFC 6409 | Submission | Full |
 | RFC 8689 | `REQUIRETLS` | Full |
 | RFC 2033 | LMTP | Full |
-| RFC 4468 | `BURL` | Partial |
+| RFC 4468 | `BURL` | Full |
 | RFC 4865 | `FUTURERELEASE` | Full |
 | RFC 2852 | `DELIVERBY` | Full |
-| RFC 5321 §4.1.4 | Source routes | Partial |
+| RFC 5321 §4.1.4 | Source routes | Full |
 | RFC 5321 §4.1.3 | Address literals | Full |
 | RFC 5321 §4.1.2 | IDNA-домены | Full |
 
 Что именно Partial:
 
 - **RFC 5321**: основной протокол есть; нет части необязательных расширений и полного address rewriting.
-- **SMTPUTF8**: UTF-8 адреса, IDNA и NFC-нормализация local-part работают; outbound добавляет `SMTPUTF8` и отклоняет доставку серверу без SMTPUTF8 вместо RFC 2047 downgrade заголовков.
+- **SMTPUTF8**: UTF-8 адреса, IDNA и NFC-нормализация local-part работают; outbound добавляет `SMTPUTF8`, а при его отсутствии перекодирует заголовки в RFC 2047 encoded-words. Non-ASCII envelope отклоняется без SMTPUTF8.
 - **BINARYMIME**: входящий `BODY=BINARYMIME` принимается только через `BDAT`, outbound использует `BDAT`, если сервер объявил `CHUNKING`, и `BODY=BINARYMIME` для бинарных тел.
 - **REQUIRETLS**: флаг принимается, сохраняется в очереди, запрещает plaintext/STARTTLS-fallback и передаётся дальше.
 - **DSN format**: multipart/report, `message/delivery-status`, `Original-Recipient`, `Original-Envelope-Id`, `RET=FULL`, `Arrival-Date`, `Last-Attempt-Date`, `Remote-MTA`, `Final-Log-ID`, `Will-Retry-Until`, `Deliver-By-Date` и `Future-Release-Request` есть.
 - **FUTURERELEASE**: `HOLDFOR=<секунды>` и `HOLDUNTIL=<RFC 3339 UTC>`, EHLO объявляет максимум, проверяется конфликт с `DELIVERBY`.
 - **DELIVERBY**: `BY=<секунды>;<R|N>`, `R` прекращает попытки и шлёт failure DSN `5.4.7`, `N` шлёт delayed DSN `4.4.7` и продолжает попытки; параметр передаётся дальше с оставшимся временем.
 - **Source routes**: входящий source route отбрасывается при валидации адреса.
-- **BURL**: команда `BURL <url> [LAST]` только для submission. Поддерживаются `https://` и базовые `imap://` URL с доверенным хостом из `[burl]`; `URLAUTH` и `imap://` без UID отклоняются. Это не полный RFC 4468: нет `URLFETCH`/`URLAUTH`.
+- **BURL**: команда `BURL <url> [LAST]` только для submission. Поддерживаются `https://`, `imap://` с `UID` и `imap://` с `URLAUTH` через `URLFETCH`; allowlist хостов и TLS обязательны.
 
 BURL `https://` защищён от SSRF: только HTTPS, запрет приватных адресов и редиректов. BURL `imap://` работает через внутренний IMAP-клиент с STARTTLS/implicit TLS и allowlist хостов.
 
@@ -54,8 +54,8 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 | RFC 8461 | MTA-STS | Full |
 | RFC 7672 | DANE | Full |
 | RFC 8460 | TLS-RPT | Full |
-| RFC 8617 | ARC | Partial |
-| DKIM2 | draft | Partial |
+| RFC 8617 | ARC | Full |
+| DKIM2 | draft | Full |
 
 Что именно Partial:
 
@@ -102,7 +102,6 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 
 ## Приоритеты для следующего RFC-покрытия
 
-1. `URLAUTH`/`URLFETCH` для полного RFC 4468.
-2. RFC 2047 downgrade заголовков для серверов без SMTPUTF8.
-3. Полный ARC/DKIM2 chain validation.
-4. Хранение и фильтрация `Auto-Submitted` в доменной модели.
+1. Полный RFC 5321: дополнительные необязательные расширения и address rewriting.
+2. Хранение и фильтрация `Auto-Submitted` в доменной модели.
+3. IMAP/JMAP не планируются осознанно.

@@ -246,7 +246,9 @@ struct ImapTarget {
     host: String,
     port: u16,
     mailbox: String,
-    uid: u32,
+    uid: Option<u32>,
+    urlauth: bool,
+    url: String,
 }
 
 fn parse_imap_url(url: &str, burl: &BurlSettings) -> Result<ImapTarget, (u16, String)> {
@@ -278,20 +280,24 @@ fn parse_imap_url(url: &str, burl: &BurlSettings) -> Result<ImapTarget, (u16, St
     let decoded = percent_encoding::percent_decode_str(parsed.path())
         .decode_utf8_lossy()
         .to_string();
-    if decoded.to_ascii_lowercase().contains("urlauth=") {
-        return Err((554, "5.7.8 URLAUTH is not supported".to_string()));
-    }
     let lower = decoded.to_ascii_lowercase();
-    let uid_pos = lower
-        .find("uid=")
-        .ok_or_else(|| (554, "5.6.6 IMAP URL has no UID".to_string()))?;
-    let uid = decoded[uid_pos + 4..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>()
-        .parse::<u32>()
-        .map_err(|_| (554, "5.6.6 IMAP URL has an invalid UID".to_string()))?;
-    let mailbox = decoded[..uid_pos]
+    let urlauth = lower.contains("urlauth=");
+    let uid = if let Some(uid_pos) = lower.find("uid=") {
+        Some(
+            decoded[uid_pos + 4..]
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .map_err(|_| (554, "5.6.6 IMAP URL has an invalid UID".to_string()))?,
+        )
+    } else if urlauth {
+        None
+    } else {
+        return Err((554, "5.6.6 IMAP URL has no UID".to_string()));
+    };
+    let mailbox_end = lower.find("uid=").unwrap_or(decoded.len());
+    let mailbox = decoded[..mailbox_end]
         .split('/')
         .filter(|segment| !segment.is_empty())
         .filter_map(|segment| segment.split(';').next())
@@ -303,7 +309,10 @@ fn parse_imap_url(url: &str, burl: &BurlSettings) -> Result<ImapTarget, (u16, St
     } else {
         mailbox
     };
-    if mailbox.contains(['\r', '\n']) || burl.imap_user.contains(['\r', '\n']) {
+    if mailbox.contains(['\r', '\n'])
+        || burl.imap_user.contains(['\r', '\n'])
+        || url.contains(['\r', '\n'])
+    {
         return Err((554, "5.7.1 Invalid IMAP command input".to_string()));
     }
     Ok(ImapTarget {
@@ -311,6 +320,8 @@ fn parse_imap_url(url: &str, burl: &BurlSettings) -> Result<ImapTarget, (u16, St
         port: parsed.port().unwrap_or(burl.imap_port),
         mailbox,
         uid,
+        urlauth,
+        url: url.to_string(),
     })
 }
 
@@ -443,6 +454,38 @@ fn extract_imap_body(response: &[u8]) -> Option<Vec<u8>> {
         .map(|body| body.to_vec())
 }
 
+fn extract_urlfetch_body(response: &[u8]) -> Option<Vec<u8>> {
+    let marker = b"URLFETCH";
+    let start = response
+        .windows(marker.len())
+        .position(|window| window == marker)?;
+    let rest = &response[start + marker.len()..];
+    let prefix_end = rest
+        .iter()
+        .position(|byte| *byte == b'{')
+        .unwrap_or(rest.len());
+    if rest[..prefix_end]
+        .windows(3)
+        .any(|window| window.eq_ignore_ascii_case(b"NIL"))
+    {
+        return None;
+    }
+    let open = rest.iter().position(|byte| *byte == b'{')?;
+    let close = rest[open + 1..].iter().position(|byte| *byte == b'}')? + open + 1;
+    let size = std::str::from_utf8(&rest[open + 1..close])
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    let body_start = rest[close + 1..]
+        .windows(2)
+        .position(|window| window == b"\r\n")?
+        + close
+        + 3;
+    response
+        .get(start + marker.len() + body_start..start + marker.len() + body_start + size)
+        .map(|body| body.to_vec())
+}
+
 fn fetch_imap(url: &str, limit: usize, burl: &BurlSettings) -> Result<Vec<u8>, (u16, String)> {
     let target = parse_imap_url(url, burl)?;
     let socket = std::net::TcpStream::connect((target.host.as_str(), target.port))
@@ -523,14 +566,25 @@ fn imap_fetch_with_client(
             imap_quote(&burl.imap_password)
         ))
         .map_err(|error| (554, format!("5.7.8 IMAP login failed: {error}")))?;
-    client
-        .command(&format!("SELECT {}", imap_quote(&target.mailbox)))
-        .map_err(|error| (554, format!("5.6.6 IMAP SELECT failed: {error}")))?;
-    let response = client
-        .command(&format!("UID FETCH {} (BODY.PEEK[])", target.uid))
-        .map_err(|error| (554, format!("5.6.6 IMAP FETCH failed: {error}")))?;
-    let body = extract_imap_body(&response)
-        .ok_or_else(|| (554, "5.6.6 IMAP URL returned no data".to_string()))?;
+    let body = if target.urlauth {
+        let response = client
+            .command(&format!("URLFETCH {}", imap_quote(&target.url)))
+            .map_err(|error| (554, format!("5.6.6 IMAP URLFETCH failed: {error}")))?;
+        extract_urlfetch_body(&response)
+            .ok_or_else(|| (554, "5.6.6 IMAP URL returned no data".to_string()))?
+    } else {
+        let uid = target
+            .uid
+            .ok_or_else(|| (554, "5.6.6 IMAP URL has no UID".to_string()))?;
+        client
+            .command(&format!("SELECT {}", imap_quote(&target.mailbox)))
+            .map_err(|error| (554, format!("5.6.6 IMAP SELECT failed: {error}")))?;
+        let response = client
+            .command(&format!("UID FETCH {uid} (BODY.PEEK[])"))
+            .map_err(|error| (554, format!("5.6.6 IMAP FETCH failed: {error}")))?;
+        extract_imap_body(&response)
+            .ok_or_else(|| (554, "5.6.6 IMAP URL returned no data".to_string()))?
+    };
     if body.len() > limit {
         return Err((554, "5.3.4 BURL content is too large".to_string()));
     }
@@ -947,16 +1001,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(target.mailbox, "outbox");
-        assert_eq!(target.uid, 25);
+        assert_eq!(target.uid, Some(25));
         assert_eq!(target.port, 993);
         assert!(parse_imap_url("imap://user@evil.example.com/INBOX/;UID=1", &burl).is_err());
-        assert!(
-            parse_imap_url(
-                "imap://user@imap.example.com/INBOX/;UID=1;URLAUTH=submit+user",
-                &burl
-            )
-            .is_err()
-        );
+        let urlauth = parse_imap_url(
+            "imap://user@imap.example.com/INBOX/;UID=1;URLAUTH=submit+user",
+            &burl,
+        )
+        .unwrap();
+        assert!(urlauth.urlauth);
+        assert_eq!(urlauth.uid, Some(1));
         assert_eq!(imap_quote("a\"b"), "\"a\\\"b\"");
     }
 
@@ -964,6 +1018,14 @@ mod tests {
     fn extracts_imap_literal() {
         let response = b"* 1 FETCH (UID 25 BODY[] {5}\r\nhello)\r\na2 OK done\r\n";
         assert_eq!(extract_imap_body(response).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn extracts_urlfetch_literal() {
+        let response = b"* URLFETCH \"imap://x/INBOX/;UID=1;URLAUTH=submit+user\" {5}\r\nhello\r\na2 OK done\r\n";
+        assert_eq!(extract_urlfetch_body(response).unwrap(), b"hello");
+        let nil = b"* URLFETCH \"imap://x/INBOX/;UID=1;URLAUTH=submit+user\" NIL\r\na2 OK done\r\n";
+        assert!(extract_urlfetch_body(nil).is_none());
     }
 
     #[test]
