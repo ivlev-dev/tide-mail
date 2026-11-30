@@ -21,7 +21,7 @@ cargo run --release -p tide-store --example bench
 ```text
 messages=5000 append=134ms (37342/s) snapshot=13ms search100=2.0ms hits=5000 reopen=8ms
 same-account concurrent messages=16000 append=215ms (74491/s) apply_pending=16000
-multi-account concurrent messages=16000 append=149ms (107309/s)
+multi-account concurrent messages=16000 append=116ms (138189/s)
 ```
 
 | Метрика | Значение |

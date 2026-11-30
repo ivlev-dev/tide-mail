@@ -1483,7 +1483,7 @@ impl Db {
 
 fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {
     let workers = std::thread::available_parallelism()
-        .map(|value| value.get().clamp(1, 4))
+        .map(|value| value.get().clamp(1, 8))
         .unwrap_or(1);
     let mut txs = Vec::with_capacity(workers);
     let mut joins = Vec::with_capacity(workers);
