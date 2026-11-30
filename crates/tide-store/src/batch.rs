@@ -248,6 +248,51 @@ pub fn decode_batch(bytes: &[u8]) -> Result<DecodedBatch, StoreError> {
     })
 }
 
+pub fn decode_record_at(bytes: &[u8], record_index: usize) -> Result<Record, StoreError> {
+    let total_len = peek_batch_len(bytes)?;
+    let total_len_usize =
+        usize::try_from(total_len).map_err(|_| StoreError::invalid_batch("batch size overflow"))?;
+    if bytes.len() != total_len_usize {
+        return Err(StoreError::invalid_batch("batch length mismatch"));
+    }
+    let header = read_batch_header(&bytes[..BATCH_HEADER_SIZE])?;
+    let footer_offset = total_len_usize - BATCH_FOOTER_SIZE;
+    let footer = &bytes[footer_offset..];
+    if &footer[0..4] != MAGIC_FOOTER {
+        return Err(StoreError::invalid_batch("footer magic mismatch"));
+    }
+    if LittleEndian::read_u16(&footer[4..6]) != PROTOCOL_VERSION {
+        return Err(StoreError::invalid_batch("footer version mismatch"));
+    }
+    if read_u32(footer, 8) != header.total_len || read_u32(footer, 12) != header.record_count {
+        return Err(StoreError::invalid_batch("footer/header mismatch"));
+    }
+    if record_index >= header.record_count as usize {
+        return Err(StoreError::invalid_batch("record index out of bounds"));
+    }
+    let mut offset = BATCH_HEADER_SIZE;
+    for index in 0..=record_index {
+        if offset + RECORD_HEADER_SIZE > footer_offset {
+            return Err(StoreError::invalid_batch("record header out of bounds"));
+        }
+        let record = &bytes[offset..footer_offset];
+        if &record[0..4] != MAGIC_RECORD
+            || LittleEndian::read_u16(&record[4..6]) != PROTOCOL_VERSION
+        {
+            return Err(StoreError::invalid_batch("record header mismatch"));
+        }
+        let record_len = read_u32(record, 20) as usize;
+        if record_len < RECORD_HEADER_SIZE || offset + record_len > footer_offset {
+            return Err(StoreError::invalid_batch("record length mismatch"));
+        }
+        if index == record_index {
+            return decode_record(&bytes[offset..offset + record_len]).map(|(_, record)| record);
+        }
+        offset += record_len;
+    }
+    Err(StoreError::invalid_batch("record index out of bounds"))
+}
+
 fn encode_record(record: &Record, out: &mut Vec<u8>) -> Result<(), StoreError> {
     let mut flags = record.flags;
     let mut payload = record.payload.clone();
@@ -446,6 +491,16 @@ mod tests {
         assert_eq!(decoded.txn_id, 7);
         assert_eq!(decoded.records, batch.records);
         assert_eq!(decoded.total_len as usize, encoded.len());
+    }
+
+    #[test]
+    fn decodes_single_record_without_full_batch() {
+        let batch = sample_batch();
+        let encoded = encode_batch(3, 11, &batch).unwrap();
+        let record = decode_record_at(&encoded, 1).unwrap();
+        assert_eq!(record.kind, KIND_FLAGS);
+        assert_eq!(record.key, "msg-1");
+        assert!(decode_record_at(&encoded, 3).is_err());
     }
 
     #[test]

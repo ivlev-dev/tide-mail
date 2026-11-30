@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -139,6 +139,48 @@ impl BlobStore {
                 })
                 .map(|bytes| bytes.to_vec())
                 .map_err(|error| StoreError::Internal(error.to_string())),
+        }
+    }
+
+    pub fn size(&self, id: &str) -> Result<u64, StoreError> {
+        if !valid_id(id) {
+            return Err(StoreError::Config("invalid blob id".into()));
+        }
+        match self.backend.as_ref() {
+            Backend::Local(root) => Ok(fs::metadata(local_path(root, id))?.len()),
+            Backend::S3 {
+                store,
+                runtime,
+                prefix,
+            } => runtime
+                .block_on(store.head(&object_path(prefix, id)))
+                .map(|meta| meta.size)
+                .map_err(|error| StoreError::Internal(error.to_string())),
+        }
+    }
+
+    pub fn get_range(&self, id: &str, offset: u64, length: u64) -> Result<Vec<u8>, StoreError> {
+        if !valid_id(id) {
+            return Err(StoreError::Config("invalid blob id".into()));
+        }
+        match self.backend.as_ref() {
+            Backend::Local(root) => {
+                let mut file = File::open(local_path(root, id))?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut data = Vec::with_capacity(length.min(16 * 1024 * 1024) as usize);
+                file.take(length).read_to_end(&mut data)?;
+                Ok(data)
+            }
+            Backend::S3 { .. } => {
+                let data = self.get(id)?;
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                let end = start
+                    .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+                    .min(data.len());
+                Ok(data[start..end].to_vec())
+            }
         }
     }
 

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::batch::{
     DecodedBatch, KIND_DELETE, KIND_FLAGS, KIND_MESSAGE, KIND_META, KIND_MOVE, NewBatch, Record,
-    decode_batch,
+    decode_record_at,
 };
 use crate::blob::{BlobStore, S3Config};
 use crate::change::{ChangeEntry, ChangesPage, SyncCursor, kind as change_kind};
@@ -27,7 +27,7 @@ use crate::format::{
     LANE_HEADER_SIZE, LaneHeader, MAX_LANE_CAPACITY, MIN_LANE_CAPACITY, SUPERBLOCK_A_OFFSET,
     SUPERBLOCK_B_OFFSET, SUPERBLOCK_SIZE, Superblock, file_size, lane_base, lane_data_start,
 };
-use crate::index::{SearchHit, SearchQuery, ShardedIndex, ShardedIndexSnapshot};
+use crate::index::{DocMeta, SearchHit, SearchQuery, ShardedIndex, ShardedIndexSnapshot};
 use crate::lane::{Durability, LaneWriter, Receipt, replay_lane, spawn_lane, write_all_at};
 
 const MAX_DATA_LANES: u16 = 128;
@@ -665,6 +665,51 @@ impl Db {
         Ok(Some(self.state().blobs.get(&blob_id)?))
     }
 
+    pub fn get_attachment_size(
+        &self,
+        message_id: &str,
+        attachment_id: usize,
+    ) -> Result<Option<u64>, StoreError> {
+        let key = format!("{message_id}:{attachment_id}");
+        if let Some(blob_id) = self.state().blob_refs.read().get(&key).cloned() {
+            return Ok(Some(self.state().blobs.size(&blob_id)?));
+        }
+        Ok(self.get_message(message_id)?.and_then(|message| {
+            message
+                .attachments
+                .get(attachment_id)
+                .map(|a| a.data.len() as u64)
+        }))
+    }
+
+    pub fn get_attachment_range(
+        &self,
+        message_id: &str,
+        attachment_id: usize,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = format!("{message_id}:{attachment_id}");
+        if let Some(blob_id) = self.state().blob_refs.read().get(&key).cloned() {
+            return Ok(Some(
+                self.state().blobs.get_range(&blob_id, offset, length)?,
+            ));
+        }
+        let Some(message) = self.get_message(message_id)? else {
+            return Ok(None);
+        };
+        let Some(attachment) = message.attachments.get(attachment_id) else {
+            return Ok(None);
+        };
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(attachment.data.len());
+        let end = start
+            .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+            .min(attachment.data.len());
+        Ok(Some(attachment.data[start..end].to_vec()))
+    }
+
     pub async fn append_messages(
         &self,
         messages: Vec<Message>,
@@ -831,11 +876,7 @@ impl Db {
         if end > self.state().mmap.len() {
             return Err(StoreError::corrupt("batch outside mmap"));
         }
-        let decoded = decode_batch(&self.state().mmap[start..end])?;
-        let record = decoded
-            .records
-            .get(location.record_index)
-            .ok_or_else(|| StoreError::corrupt("record index out of bounds"))?;
+        let record = decode_record_at(&self.state().mmap[start..end], location.record_index)?;
         let mut message = Message::decode(&record.payload)?;
         if let Some(doc) = self.state().index.get(id) {
             message.flags = doc.flags;
@@ -843,6 +884,14 @@ impl Db {
             message.mailbox = doc.mailbox.clone();
         }
         Ok(Some(message))
+    }
+
+    pub fn get_message_meta(&self, id: &str) -> Option<DocMeta> {
+        self.state().index.get_meta(id)
+    }
+
+    pub fn message_account(&self, id: &str) -> Option<String> {
+        self.state().index.get_meta(id).map(|meta| meta.account_id)
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {
@@ -1015,19 +1064,29 @@ impl Db {
     pub fn account_stats(&self, account_id: &str) -> AccountStats {
         let inner = self.state();
         let index = &*inner.index;
-        let mut stats = AccountStats::default();
+        let mut total = 0u64;
+        let mut unread = 0u64;
+        let mut mailboxes: HashMap<String, MailboxStats> = HashMap::new();
         index.for_each_doc_for_account(account_id, |doc| {
-            stats.total += 1;
-            if doc.flags & tide_core::flags::SEEN == 0 {
-                stats.unread += 1;
+            total += 1;
+            let is_unread = doc.flags & tide_core::flags::SEEN == 0;
+            if is_unread {
+                unread += 1;
             }
-            let mailbox = stats.mailboxes.entry(doc.mailbox.clone()).or_default();
+            let mailbox = match mailboxes.get_mut(doc.mailbox.as_str()) {
+                Some(mailbox) => mailbox,
+                None => mailboxes.entry(doc.mailbox.clone()).or_default(),
+            };
             mailbox.total += 1;
-            if doc.flags & tide_core::flags::SEEN == 0 {
+            if is_unread {
                 mailbox.unread += 1;
             }
         });
-        stats
+        AccountStats {
+            total,
+            unread,
+            mailboxes,
+        }
     }
 
     pub fn sync_cursor(&self, account_id: &str) -> SyncCursor {
@@ -1056,17 +1115,11 @@ impl Db {
             }
         };
         let limit = limit.max(1) as usize;
-        let mut selected = Vec::new();
-        let mut next_seq = since_seq;
-        let mut has_more = false;
-        for entry in entries.iter().filter(|entry| entry.seq > since_seq) {
-            if selected.len() >= limit {
-                has_more = true;
-                break;
-            }
-            next_seq = entry.seq;
-            selected.push(entry.clone());
-        }
+        let start = entries.partition_point(|entry| entry.seq <= since_seq);
+        let end = (start + limit).min(entries.len());
+        let selected = entries[start..end].to_vec();
+        let next_seq = selected.last().map_or(since_seq, |entry| entry.seq);
+        let has_more = end < entries.len();
         ChangesPage {
             entries: selected,
             next_seq,

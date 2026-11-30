@@ -50,6 +50,24 @@ pub fn message_to_body(message: &Message) -> MessageBody {
     }
 }
 
+pub fn doc_meta_to_proto(meta: &tide_store::DocMeta) -> MessageMeta {
+    MessageMeta {
+        id: meta.id.clone(),
+        account_id: meta.account_id.clone(),
+        mailbox: meta.mailbox.clone(),
+        thread_id: meta.thread_id.clone(),
+        message_id: meta.message_id_header.clone(),
+        subject: meta.subject.clone(),
+        from: meta.from.iter().map(address).collect(),
+        to: meta.to.iter().map(address).collect(),
+        cc: meta.cc.iter().map(address).collect(),
+        date: meta.date,
+        flags: meta.flags,
+        size: meta.size,
+        snippet: String::new(),
+    }
+}
+
 pub fn change_to_meta(entry: &ChangeEntry) -> MessageMeta {
     MessageMeta {
         id: entry.message_id.clone(),

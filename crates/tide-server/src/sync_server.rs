@@ -15,10 +15,13 @@ use crate::convert::change_to_sync;
 use crate::net::{BufferedConn, Conn};
 use crate::virus_scan::VirusScanner;
 
+const TRANSACTION_TTL_SECS: i64 = 3600;
+const TRANSACTION_LIMIT: usize = 10_000;
+
 pub struct StoreSyncBackend {
     db: Db,
     antivirus: Option<Arc<VirusScanner>>,
-    transactions: RwLock<std::collections::HashMap<String, SyncPushResult>>,
+    transactions: RwLock<std::collections::HashMap<String, (i64, SyncPushResult)>>,
 }
 
 impl StoreSyncBackend {
@@ -83,8 +86,15 @@ impl SyncBackend for StoreSyncBackend {
         operations: Vec<SyncOperation>,
     ) -> Result<SyncPushResult, SyncError> {
         let key = format!("{account_id}/{txn_id}");
-        if let Some(result) = self.transactions.read().get(&key) {
-            return Ok(result.clone());
+        let now = crate::auth::now_millis() / 1000;
+        {
+            let mut transactions = self.transactions.write();
+            if let Some((created_at, result)) = transactions.get(&key) {
+                if now - *created_at <= TRANSACTION_TTL_SECS {
+                    return Ok(result.clone());
+                }
+                transactions.remove(&key);
+            }
         }
         let mut applied = 0u32;
         let mut rejected = Vec::new();
@@ -131,9 +141,9 @@ impl SyncBackend for StoreSyncBackend {
                 continue;
             }
             if operation.kind != op_kind::PUT_MESSAGE {
-                match self.db.get_message(&operation.message_id) {
-                    Ok(Some(message)) if message.account_id == account_id => {}
-                    Ok(Some(_)) => {
+                match self.db.message_account(&operation.message_id) {
+                    Some(owner) if owner == account_id => {}
+                    Some(_) => {
                         rejected.push(SyncReject {
                             message_id: operation.message_id,
                             code: 403,
@@ -141,19 +151,11 @@ impl SyncBackend for StoreSyncBackend {
                         });
                         continue;
                     }
-                    Ok(None) => {
+                    None => {
                         rejected.push(SyncReject {
                             message_id: operation.message_id,
                             code: 404,
                             message: "message not found".into(),
-                        });
-                        continue;
-                    }
-                    Err(error) => {
-                        rejected.push(SyncReject {
-                            message_id: operation.message_id,
-                            code: 500,
-                            message: error.to_string(),
                         });
                         continue;
                     }
@@ -199,7 +201,11 @@ impl SyncBackend for StoreSyncBackend {
             rejected,
             cursor,
         };
-        self.transactions.write().insert(key, result.clone());
+        let mut transactions = self.transactions.write();
+        if transactions.len() >= TRANSACTION_LIMIT {
+            transactions.retain(|_, (created_at, _)| now - *created_at <= TRANSACTION_TTL_SECS);
+        }
+        transactions.insert(key, (now, result.clone()));
         Ok(result)
     }
 
@@ -211,35 +217,36 @@ impl SyncBackend for StoreSyncBackend {
         offset: u64,
         length: u32,
     ) -> Result<BlobChunk, SyncError> {
-        let message = self
+        let owner = self
             .db
-            .get_message(message_id)
-            .map_err(|error| SyncError::Backend(error.to_string()))?
+            .message_account(message_id)
             .ok_or_else(|| SyncError::Backend("message not found".into()))?;
-        if message.account_id != account_id {
+        if owner != account_id {
             return Err(SyncError::Unauthorized("account mismatch".into()));
         }
         let index = attachment_id
             .parse::<usize>()
             .map_err(|_| SyncError::Backend("invalid attachment id".into()))?;
-        let attachment = message
-            .attachments
-            .get(index)
+        let size = self
+            .db
+            .get_attachment_size(message_id, index)
+            .map_err(|error| SyncError::Backend(error.to_string()))?
             .ok_or_else(|| SyncError::Backend("attachment not found".into()))?;
-        let start =
-            usize::try_from(offset).map_err(|_| SyncError::Backend("offset overflow".into()))?;
-        if start > attachment.data.len() {
+        if offset > size {
             return Err(SyncError::Backend("offset out of range".into()));
         }
-        let end = start
-            .saturating_add(length as usize)
-            .min(attachment.data.len());
+        let end = offset.saturating_add(u64::from(length)).min(size);
+        let data = self
+            .db
+            .get_attachment_range(message_id, index, offset, end - offset)
+            .map_err(|error| SyncError::Backend(error.to_string()))?
+            .ok_or_else(|| SyncError::Backend("attachment not found".into()))?;
         Ok(BlobChunk {
             message_id: message_id.to_string(),
             attachment_id: attachment_id.to_string(),
             offset,
-            data: attachment.data[start..end].to_vec(),
-            eof: end == attachment.data.len(),
+            data,
+            eof: end == size,
         })
     }
 }

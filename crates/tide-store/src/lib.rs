@@ -15,5 +15,5 @@ pub use db::{AccountStats, Db, MailboxStats, StoreOptions, StoreStats};
 pub use error::StoreError;
 pub use folder::{DEFAULT_FOLDERS, Folder, FolderRecord, validate_folder_name};
 pub use index::ShardedIndex;
-pub use index::{SearchHit, SearchQuery};
+pub use index::{DocMeta, SearchHit, SearchQuery};
 pub use lane::{Durability, Receipt};

@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::auth::{Account, AuthError};
-use crate::convert::{message_to_body, message_to_meta};
+use crate::convert::{doc_meta_to_proto, message_to_body, message_to_meta};
 use crate::net::{BufferedConn, Conn};
 
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -611,8 +611,8 @@ async fn route(
             let hits = app.db.search(&query);
             let messages = hits
                 .iter()
-                .filter_map(|hit| app.db.get_message(&hit.id).ok().flatten())
-                .map(|message| message_to_meta(&message))
+                .filter_map(|hit| app.db.get_message_meta(&hit.id))
+                .map(|meta| doc_meta_to_proto(&meta))
                 .collect::<Vec<_>>();
             send_proto(conn, 200, ListResponse { messages, total })
                 .await
@@ -693,15 +693,15 @@ async fn route(
             ensure_account(&account, &request.account_id)?;
             let mut affected = 0u64;
             for id in request.ids {
-                let Some(message) = app.db.get_message(&id)? else {
+                let Some(meta) = app.db.get_message_meta(&id) else {
                     continue;
                 };
-                if message.account_id != account.id {
+                if meta.account_id != account.id {
                     continue;
                 }
                 let flags = match request.mode {
-                    flags_mode::ADD => message.flags | request.flags,
-                    flags_mode::REMOVE => message.flags & !request.flags,
+                    flags_mode::ADD => meta.flags | request.flags,
+                    flags_mode::REMOVE => meta.flags & !request.flags,
                     _ => request.flags,
                 };
                 app.db.update_flags(&id, flags).await?;
@@ -717,8 +717,8 @@ async fn route(
             ensure_account(&account, &request.account_id)?;
             let mut affected = 0u64;
             for id in request.ids {
-                if let Some(message) = app.db.get_message(&id)? {
-                    if message.account_id == account.id {
+                if let Some(meta) = app.db.get_message_meta(&id) {
+                    if meta.account_id == account.id {
                         app.db.delete_message(&id).await?;
                         affected += 1;
                     }
@@ -734,8 +734,8 @@ async fn route(
             ensure_account(&account, &request.account_id)?;
             let mut affected = 0u64;
             for id in request.ids {
-                if let Some(message) = app.db.get_message(&id)? {
-                    if message.account_id == account.id {
+                if let Some(meta) = app.db.get_message_meta(&id) {
+                    if meta.account_id == account.id {
                         app.db
                             .move_message(&id, &account.id, &request.mailbox)
                             .await?;

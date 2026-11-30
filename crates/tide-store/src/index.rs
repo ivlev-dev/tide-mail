@@ -95,6 +95,22 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocMeta {
+    pub id: String,
+    pub account_id: String,
+    pub mailbox: String,
+    pub subject: String,
+    pub from: Vec<tide_core::Address>,
+    pub to: Vec<tide_core::Address>,
+    pub cc: Vec<tide_core::Address>,
+    pub thread_id: String,
+    pub message_id_header: String,
+    pub size: u64,
+    pub date: i64,
+    pub flags: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Doc {
     pub id: String,
@@ -167,6 +183,25 @@ impl From<&Message> for Doc {
             date: message.date,
             flags: message.flags,
             body: message.body_text.clone(),
+        }
+    }
+}
+
+impl Doc {
+    pub fn meta(&self) -> DocMeta {
+        DocMeta {
+            id: self.id.clone(),
+            account_id: self.account_id.clone(),
+            mailbox: self.mailbox.clone(),
+            subject: self.subject.clone(),
+            from: self.from_addresses.clone(),
+            to: self.to_addresses.clone(),
+            cc: self.cc_addresses.clone(),
+            thread_id: self.thread_id.clone(),
+            message_id_header: self.message_id_header.clone(),
+            size: self.size,
+            date: self.date,
+            flags: self.flags,
         }
     }
 }
@@ -1014,6 +1049,12 @@ impl ShardedIndex {
         self.shards
             .iter()
             .find_map(|shard| shard.read().get(id).cloned())
+    }
+
+    pub fn get_meta(&self, id: &str) -> Option<DocMeta> {
+        self.shards
+            .iter()
+            .find_map(|shard| shard.read().get(id).map(Doc::meta))
     }
 
     pub fn len(&self) -> usize {
