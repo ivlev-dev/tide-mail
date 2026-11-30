@@ -27,6 +27,7 @@ pub async fn serve_http(app: Arc<App>, listener: TcpListener, use_tls: bool) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
                 monoio::spawn(async move {
                     let conn = if use_tls {
@@ -280,7 +281,14 @@ async fn route(
                 "too many failed authentication attempts",
             ));
         }
-        match app.registry.authenticate(&auth.account_id, &auth.password) {
+        let registry = app.registry.clone();
+        let account_id = auth.account_id.clone();
+        let password = auth.password.clone();
+        let auth_result =
+            monoio::spawn_blocking(move || registry.authenticate(&account_id, &password))
+                .await
+                .map_err(|_| ApiError::internal("auth task canceled"))?;
+        match auth_result {
             Ok(account) => {
                 app.security
                     .auth_guard
@@ -797,6 +805,20 @@ async fn route(
     }
 }
 
+async fn parse_message_blocking(
+    raw: Vec<u8>,
+    account_id: String,
+    mailbox: String,
+    id: String,
+) -> Result<tide_core::Message, ApiError> {
+    let parsed = monoio::spawn_blocking(move || parse_message(&raw, account_id, mailbox, id)).await;
+    match parsed {
+        Ok(Ok(message)) => Ok(message),
+        Ok(Err(error)) => Err(ApiError::bad_request(error.to_string())),
+        Err(_) => Err(ApiError::internal("parse task canceled")),
+    }
+}
+
 async fn send_raw(
     app: &App,
     account: &Account,
@@ -819,8 +841,13 @@ async fn send_raw(
         }
     }
     let id = Uuid::new_v4().to_string();
-    let message = parse_message(&raw, account.id.clone(), mailbox, id.clone())
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let message = parse_message_blocking(
+        raw.clone(),
+        account.id.clone(),
+        mailbox.to_string(),
+        id.clone(),
+    )
+    .await?;
     app.db.append_message_with_blobs(message).await?;
     let mut queued = false;
     if let Some(outbound) = app.outbound.as_ref() {
@@ -839,9 +866,13 @@ async fn send_raw(
     for recipient in envelope_to {
         if let Some(target) = app.registry.account(recipient) {
             if target.id != account.id {
-                let copy =
-                    parse_message(&raw, target.id.clone(), "INBOX", Uuid::new_v4().to_string())
-                        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                let copy = parse_message_blocking(
+                    raw.clone(),
+                    target.id.clone(),
+                    "INBOX".to_string(),
+                    Uuid::new_v4().to_string(),
+                )
+                .await?;
                 app.db.append_message_with_blobs(copy).await?;
             }
         }

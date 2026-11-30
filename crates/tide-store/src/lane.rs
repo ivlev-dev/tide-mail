@@ -37,7 +37,7 @@ pub struct Receipt {
 
 enum LaneCommand {
     Write {
-        batch: NewBatch,
+        batch: Arc<NewBatch>,
         reply: oneshot::Sender<Result<Receipt, StoreError>>,
     },
     Checkpoint {
@@ -85,7 +85,7 @@ impl LaneWriter {
         self.handle.lane_id
     }
 
-    pub async fn append(&self, batch: NewBatch) -> Result<Receipt, StoreError> {
+    pub async fn append(&self, batch: Arc<NewBatch>) -> Result<Receipt, StoreError> {
         let (reply, receiver) = oneshot::channel();
         self.handle
             .tx
@@ -98,7 +98,7 @@ impl LaneWriter {
         })?
     }
 
-    pub fn append_blocking(&self, batch: NewBatch) -> Result<Receipt, StoreError> {
+    pub fn append_blocking(&self, batch: Arc<NewBatch>) -> Result<Receipt, StoreError> {
         futures::executor::block_on(self.append(batch))
     }
 
@@ -530,10 +530,10 @@ mod tests {
         )
         .unwrap();
         let receipt = writer
-            .append_blocking(NewBatch::single(crate::batch::Record::note(
+            .append_blocking(Arc::new(NewBatch::single(crate::batch::Record::note(
                 "key",
                 vec![1, 2, 3],
-            )))
+            ))))
             .unwrap();
         assert_eq!(receipt.seq, 1);
         assert!(receipt.durable);

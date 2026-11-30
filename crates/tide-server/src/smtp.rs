@@ -23,6 +23,7 @@ pub async fn serve_smtp(
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
                 monoio::spawn(async move {
                     if let Err(error) =
@@ -96,6 +97,7 @@ async fn handle_connection(
             return Ok(());
         };
         if app.security.enabled
+            && !session.in_data()
             && !app.security.rate_limiter.allow(
                 &format!("smtp:cmd:{peer}"),
                 app.security.smtp_commands_pm,
@@ -138,8 +140,15 @@ async fn handle_connection(
                         }
                         session.auth_failure()
                     } else {
-                        match app.registry.authenticate(&username, &secret) {
-                            Ok(account) => {
+                        let registry = app.registry.clone();
+                        let account_id = username.clone();
+                        let password = secret.clone();
+                        let result = monoio::spawn_blocking(move || {
+                            registry.authenticate(&account_id, &password)
+                        })
+                        .await;
+                        match result {
+                            Ok(Ok(account)) => {
                                 app.security.auth_guard.record_success(peer, &username);
                                 if let Some(audit) = &app.security.audit {
                                     audit.record(
@@ -149,7 +158,7 @@ async fn handle_connection(
                                 }
                                 session.auth_success(account.email)
                             }
-                            Err(_) => {
+                            _ => {
                                 app.security.auth_guard.record_failure(peer, &username);
                                 if let Some(audit) = &app.security.audit {
                                     audit.record(
@@ -950,11 +959,22 @@ async fn deliver(
             &recipient,
             &id,
         );
-        let message = match parse_message(&traced, recipient.clone(), mailbox, id.clone()) {
-            Ok(message) => message,
-            Err(error) => {
+        let parse_recipient = recipient.clone();
+        let parse_mailbox = mailbox.to_string();
+        let parse_id = id.clone();
+        let parsed = monoio::spawn_blocking(move || {
+            parse_message(&traced, parse_recipient, parse_mailbox, parse_id)
+        })
+        .await;
+        let message = match parsed {
+            Ok(Ok(message)) => message,
+            Ok(Err(error)) => {
                 eprintln!("smtp parse: {error}");
                 return tide_smtp::Reply::new(554, "5.6.0 Message could not be parsed");
+            }
+            Err(_) => {
+                eprintln!("smtp parse: blocking task canceled");
+                return tide_smtp::Reply::new(451, "4.3.0 Temporary parse failure");
             }
         };
         if let Err(error) = app.db.append_message_with_blobs(message).await {

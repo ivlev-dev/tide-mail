@@ -50,6 +50,8 @@ impl Conn {
 pub struct BufferedConn {
     conn: Conn,
     buffer: Vec<u8>,
+    start: usize,
+    read_buf: Vec<u8>,
     eof: bool,
     keep_alive: bool,
     cors_origin: String,
@@ -60,6 +62,8 @@ impl BufferedConn {
         Self {
             conn,
             buffer: Vec::new(),
+            start: 0,
+            read_buf: vec![0u8; 16 * 1024],
             eof: false,
             keep_alive: false,
             cors_origin: "*".to_string(),
@@ -82,42 +86,68 @@ impl BufferedConn {
         self.keep_alive
     }
 
+    fn compact(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        if self.start >= self.buffer.len() {
+            self.buffer.clear();
+        } else if self.start >= 64 * 1024 {
+            self.buffer.drain(..self.start);
+        } else {
+            return;
+        }
+        self.start = 0;
+    }
+
     pub async fn fill(&mut self) -> io::Result<usize> {
         if self.eof {
             return Ok(0);
         }
-        let mut chunk = vec![0u8; 16 * 1024];
+        self.compact();
+        let chunk = std::mem::take(&mut self.read_buf);
         let (result, returned) = self.conn.read(chunk).await;
         let read = result?;
-        chunk = returned;
+        self.read_buf = returned;
         if read == 0 {
             self.eof = true;
         } else {
-            self.buffer.extend_from_slice(&chunk[..read]);
+            self.buffer.extend_from_slice(&self.read_buf[..read]);
         }
         Ok(read)
     }
 
     pub async fn read_line(&mut self, max: usize) -> io::Result<Option<Vec<u8>>> {
         loop {
-            if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-                let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
+            if let Some(position) = self.buffer[self.start..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                let end = self.start + position;
+                let mut line = self.buffer[self.start..=end].to_vec();
                 while line
                     .last()
                     .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
                 {
                     line.pop();
                 }
+                self.start = end + 1;
+                if self.start >= self.buffer.len() {
+                    self.buffer.clear();
+                    self.start = 0;
+                }
                 return Ok(Some(line));
             }
-            if self.buffer.len() > max {
+            if self.buffer.len() - self.start > max {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
             }
             if self.eof {
-                if self.buffer.is_empty() {
+                if self.start >= self.buffer.len() {
                     return Ok(None);
                 }
-                let line = std::mem::take(&mut self.buffer);
+                let line = self.buffer[self.start..].to_vec();
+                self.buffer.clear();
+                self.start = 0;
                 return Ok(Some(line));
             }
             self.fill().await?;
@@ -128,7 +158,7 @@ impl BufferedConn {
         if length > max {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
         }
-        while self.buffer.len() < length {
+        while self.buffer.len() - self.start < length {
             if self.eof {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -137,15 +167,29 @@ impl BufferedConn {
             }
             self.fill().await?;
         }
-        Ok(self.buffer.drain(..length).collect())
+        let end = self.start + length;
+        let data = self.buffer[self.start..end].to_vec();
+        self.start = end;
+        if self.start >= self.buffer.len() {
+            self.buffer.clear();
+            self.start = 0;
+        }
+        Ok(data)
     }
 
     pub async fn read_headers(&mut self, max: usize) -> io::Result<Vec<u8>> {
         loop {
-            if let Some(position) = find_header_end(&self.buffer) {
-                return Ok(self.buffer.drain(..position).collect());
+            if let Some(position) = find_header_end(&self.buffer[self.start..]) {
+                let end = self.start + position;
+                let headers = self.buffer[self.start..end].to_vec();
+                self.start = end;
+                if self.start >= self.buffer.len() {
+                    self.buffer.clear();
+                    self.start = 0;
+                }
+                return Ok(headers);
             }
-            if self.buffer.len() > max {
+            if self.buffer.len() - self.start > max {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "headers too large",
@@ -167,6 +211,7 @@ impl BufferedConn {
 
     pub async fn start_tls(&mut self, acceptor: &TlsAcceptor) -> io::Result<()> {
         self.buffer.clear();
+        self.start = 0;
         let conn = std::mem::replace(&mut self.conn, Conn::Empty);
         match conn {
             Conn::Plain(stream) => {
@@ -196,4 +241,53 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
         .windows(2)
         .position(|window| window == b"\n\n")
         .map(|position| position + 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_lines_without_draining_buffer() {
+        let mut conn = BufferedConn::new(Conn::Empty);
+        conn.buffer = b"one\r\ntwo\r\nthree".to_vec();
+        conn.eof = true;
+        assert_eq!(
+            futures::executor::block_on(conn.read_line(1024))
+                .unwrap()
+                .unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            futures::executor::block_on(conn.read_line(1024))
+                .unwrap()
+                .unwrap(),
+            b"two"
+        );
+        assert_eq!(
+            futures::executor::block_on(conn.read_line(1024))
+                .unwrap()
+                .unwrap(),
+            b"three"
+        );
+        assert!(
+            futures::executor::block_on(conn.read_line(1024))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reads_exact_and_headers_from_offset() {
+        let mut conn = BufferedConn::new(Conn::Empty);
+        conn.buffer = b"head\r\n\r\nbody".to_vec();
+        assert_eq!(
+            futures::executor::block_on(conn.read_headers(1024)).unwrap(),
+            b"head\r\n\r\n"
+        );
+        assert_eq!(
+            futures::executor::block_on(conn.read_exact(4, 1024)).unwrap(),
+            b"body"
+        );
+    }
 }

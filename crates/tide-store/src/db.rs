@@ -203,7 +203,7 @@ struct ApplyJob {
     seq: u64,
     batch_offset: u64,
     batch_len: u64,
-    records: Vec<Record>,
+    batch: Arc<NewBatch>,
     decoded_messages: Vec<Option<Message>>,
     reply: futures_channel::oneshot::Sender<Result<(), StoreError>>,
 }
@@ -225,7 +225,7 @@ impl ApplyHandle {
         seq: u64,
         batch_offset: u64,
         batch_len: u64,
-        records: Vec<Record>,
+        batch: Arc<NewBatch>,
         decoded_messages: Vec<Option<Message>>,
     ) -> Result<(), StoreError> {
         let (reply, receiver) = futures_channel::oneshot::channel();
@@ -235,7 +235,7 @@ impl ApplyHandle {
                 seq,
                 batch_offset,
                 batch_len,
-                records,
+                batch,
                 decoded_messages,
                 reply,
             }))
@@ -251,7 +251,7 @@ impl ApplyHandle {
         seq: u64,
         batch_offset: u64,
         batch_len: u64,
-        records: Vec<Record>,
+        batch: Arc<NewBatch>,
         decoded_messages: Vec<Option<Message>>,
     ) -> Result<(), StoreError> {
         let (reply, receiver) = futures_channel::oneshot::channel();
@@ -262,7 +262,7 @@ impl ApplyHandle {
                 seq,
                 batch_offset,
                 batch_len,
-                records,
+                batch,
                 decoded_messages,
                 reply,
             }))
@@ -781,8 +781,8 @@ impl Db {
         decoded_messages: Vec<Option<Message>>,
         wait_apply: bool,
     ) -> Result<Receipt, StoreError> {
-        let records = batch.records.clone();
-        let receipt = lane.append(batch).await?;
+        let batch = Arc::new(batch);
+        let receipt = lane.append(Arc::clone(&batch)).await?;
         let apply = &self.state().apply;
         if wait_apply {
             apply
@@ -791,7 +791,7 @@ impl Db {
                     receipt.seq,
                     receipt.offset,
                     receipt.total_len,
-                    records,
+                    batch,
                     decoded_messages,
                 )
                 .await?;
@@ -801,7 +801,7 @@ impl Db {
                 receipt.seq,
                 receipt.offset,
                 receipt.total_len,
-                records,
+                batch,
                 decoded_messages,
             )?;
         }
@@ -1178,11 +1178,11 @@ impl Db {
         let chunk_count = bytes.len().div_ceil(SNAPSHOT_CHUNK_SIZE).max(1) as u32;
         for (index, chunk) in bytes.chunks(SNAPSHOT_CHUNK_SIZE).enumerate() {
             index_lane
-                .append(NewBatch::single(Record::new(
+                .append(Arc::new(NewBatch::single(Record::new(
                     KIND_META,
                     format!("snap:{id}:{index}"),
                     chunk.to_vec(),
-                )))
+                ))))
                 .await?;
         }
         let manifest = SnapshotManifest {
@@ -1199,11 +1199,11 @@ impl Db {
                 .collect(),
         };
         index_lane
-            .append(NewBatch::single(Record::new(
+            .append(Arc::new(NewBatch::single(Record::new(
                 KIND_META,
                 format!("snap:{id}"),
                 manifest.encode()?,
-            )))
+            ))))
             .await?;
         for position in &positions {
             self.state().lanes[position.lane as usize]
@@ -1401,9 +1401,14 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
     let mut changes = context.changes.write();
     let mut folders = context.folders.write();
     let mut blob_refs = context.blob_refs.write();
-    if job.records.iter().all(|record| record.kind == KIND_MESSAGE) {
-        let mut messages = Vec::with_capacity(job.records.len());
-        for (record_index, record) in job.records.iter().enumerate() {
+    if job
+        .batch
+        .records
+        .iter()
+        .all(|record| record.kind == KIND_MESSAGE)
+    {
+        let mut messages = Vec::with_capacity(job.batch.records.len());
+        for (record_index, record) in job.batch.records.iter().enumerate() {
             let message = job
                 .decoded_messages
                 .get(record_index)
@@ -1424,7 +1429,7 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
         index.insert_many(&messages);
         return Ok(());
     }
-    for (record_index, record) in job.records.iter().enumerate() {
+    for (record_index, record) in job.batch.records.iter().enumerate() {
         match record.kind {
             KIND_MESSAGE => {
                 let message = job

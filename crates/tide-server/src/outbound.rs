@@ -625,6 +625,7 @@ fn deliver_host(
         .local_addr()
         .map(|address| address.ip().to_string())
         .unwrap_or_default();
+    let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;

@@ -262,6 +262,7 @@ pub async fn serve_sync(app: Arc<App>, listener: TcpListener, use_tls: bool) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
                 let backend = Arc::clone(&backend);
                 monoio::spawn(async move {
