@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_resolver::Resolver;
 use hickory_resolver::proto::rr::RData;
 use hickory_resolver::proto::rr::RecordType;
 use parking_lot::RwLock;
@@ -193,10 +192,7 @@ fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
 }
 
 fn lookup_txt(name: &str) -> Result<Vec<String>, String> {
-    let resolver = Resolver::builder_tokio()
-        .map_err(|error| error.to_string())?
-        .build()
-        .map_err(|error| error.to_string())?;
+    let resolver = crate::runtime::resolver();
     let lookup = crate::runtime::shared()
         .block_on(resolver.txt_lookup(name))
         .map_err(|error| error.to_string())?;
@@ -219,10 +215,7 @@ pub struct DaneRecord {
 }
 
 pub fn lookup_dane(host: &str) -> Result<Vec<DaneRecord>, String> {
-    let resolver = Resolver::builder_tokio()
-        .map_err(|error| error.to_string())?
-        .build()
-        .map_err(|error| error.to_string())?;
+    let resolver = crate::runtime::resolver();
     let lookup = match crate::runtime::shared().block_on(resolver.lookup(host, RecordType::TLSA)) {
         Ok(lookup) => lookup,
         Err(error)

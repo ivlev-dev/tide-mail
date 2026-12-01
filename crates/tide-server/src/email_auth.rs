@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 
 use crate::config::DkimSettings;
-use hickory_resolver::Resolver;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RData;
 use mail_auth::{
@@ -54,10 +53,7 @@ pub fn verify(
     raw: Vec<u8>,
 ) -> Result<Verification, String> {
     crate::runtime::shared().block_on(async move {
-        let resolver = Resolver::builder_tokio()
-            .map_err(|error| error.to_string())?
-            .build()
-            .map_err(|error| error.to_string())?;
+        let resolver = crate::runtime::resolver().clone();
         let message =
             AuthenticatedMessage::parse(&raw).ok_or_else(|| "message parse failed".to_string())?;
         let dkim = authenticator.verify_dkim(&message).await;
