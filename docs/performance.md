@@ -19,18 +19,18 @@ cargo run --release -p tide-store --example bench
 ## Результат на тестовой машине
 
 ```text
-messages=5000 append=144ms (34651/s) snapshot=22ms search100=2.2ms hits=5000 reopen=10ms
-same-account concurrent messages=16000 append=253ms (63277/s) apply_pending=16000
-multi-account concurrent messages=16000 append=129ms (123999/s)
+messages=5000 append=131ms (38065/s) snapshot=22ms search100=2.3ms hits=5000 reopen=10ms
+same-account concurrent messages=16000 append=211ms (75696/s) apply_pending=16000
+multi-account concurrent messages=16000 append=117ms (136738/s)
 ```
 
 | Метрика | Значение |
 |---|---|
-| durable append, один поток | ~35 000 msg/s |
-| group commit, same account | ~63 000 msg/s |
-| group commit, 8 accounts | ~124 000 msg/s |
+| durable append, один поток | ~38 000 msg/s |
+| group commit, same account | ~76 000 msg/s |
+| group commit, 8 accounts | ~137 000 msg/s |
 | snapshot 5k | ~22 мс |
-| поиск, 100 запросов | ~2.2 мс |
+| поиск, 100 запросов | ~2.3 мс |
 | reopen со снапшотом | ~10 мс |
 
 Цифры зависят от диска: `RWF_DSYNC` упирается в fsync/кэш накопителя. На NVMe результаты выше, на HDD — ниже.
@@ -66,6 +66,7 @@ multi-account concurrent messages=16000 append=129ms (123999/s)
 28. **Кэш DKIM-файла.** PEM читается с диска один раз.
 29. **Auto-Submitted/DSN.** `is_dsn` без 8 КиБ lowercase-копии; `received_hops` только по заголовкам.
 30. **HTTP body без копии.** `send_proto`/`send_error`/вложения пишутся через `write_owned`.
+31. **Однопоточный apply.** Токенизация вынесена из-под `catalog`/`changes`, `AHashMap` для stem-кэша и stopwords, предварительный capacity для токенов. Индексация 5000 писем: ~92 → ~54 мс.
 
 ## Узкие места
 

@@ -640,7 +640,7 @@ fn char_to_byte(value: &str, char_index: usize) -> usize {
 }
 
 fn tokenize(value: &str) -> Vec<Arc<str>> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(value.len() / 6 + 4);
     if value.is_ascii() {
         for word in value.split(|character: char| {
             !character.is_ascii_alphanumeric() && character != '_' && character != '-'
@@ -679,8 +679,10 @@ fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
 
 fn stem_cached(token: &str, cyrillic: bool) -> Arc<str> {
     thread_local! {
-        static ENGLISH: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
-        static RUSSIAN: RefCell<HashMap<String, Arc<str>>> = RefCell::new(HashMap::new());
+        static ENGLISH: RefCell<ahash::AHashMap<String, Arc<str>>> =
+            RefCell::new(ahash::AHashMap::new());
+        static RUSSIAN: RefCell<ahash::AHashMap<String, Arc<str>>> =
+            RefCell::new(ahash::AHashMap::new());
     }
     if cyrillic {
         RUSSIAN.with(|cache| {
@@ -726,7 +728,7 @@ fn russian_stemmer() -> &'static Stemmer {
 }
 
 fn is_stopword(word: &str) -> bool {
-    static WORDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    static WORDS: OnceLock<ahash::AHashSet<&'static str>> = OnceLock::new();
     let words = WORDS.get_or_init(|| STOPWORDS.iter().copied().collect());
     words.contains(word)
 }
