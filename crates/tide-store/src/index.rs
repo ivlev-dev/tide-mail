@@ -201,27 +201,31 @@ struct Postings {
 impl Default for Postings {
     fn default() -> Self {
         Self {
-            shards: (0..16).map(|_| ahash::AHashMap::new()).collect(),
+            shards: vec![ahash::AHashMap::new()],
         }
     }
 }
 
 impl Postings {
-    fn shard(term: &str) -> usize {
+    fn shard(&self, term: &str) -> usize {
+        if self.shards.len() <= 1 {
+            return 0;
+        }
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for byte in term.as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        (hash as usize) % 16
+        (hash as usize) % self.shards.len()
     }
 
     fn get(&self, term: &str) -> Option<&Vec<Posting>> {
-        self.shards[Self::shard(term)].get(term)
+        self.shards[self.shard(term)].get(term)
     }
 
     fn push(&mut self, term: &str, posting: Posting) {
-        let shard = &mut self.shards[Self::shard(term)];
+        let shard_index = self.shard(term);
+        let shard = &mut self.shards[shard_index];
         if let Some(postings) = shard.get_mut(term) {
             postings.push(posting);
         } else {
@@ -280,19 +284,23 @@ impl SearchIndex {
             Ok(value) => value,
             Err(_) => return,
         };
-        let mut subject_tokens = tokenize(&doc.subject);
-        let mut body_tokens = tokenize(&doc.body);
-        let mut from_tokens = tokenize(&doc.from);
-        let length = subject_tokens.len() + body_tokens.len();
+        let subject_terms = tokenize_counts(&doc.subject);
+        let body_terms = tokenize_counts(&doc.body);
+        let from_terms = tokenize_counts(&doc.from);
+        let length = subject_terms
+            .iter()
+            .chain(body_terms.iter())
+            .map(|(_, count)| *count)
+            .sum::<u32>();
 
-        add_terms(&mut self.subject_terms, doc_id, &mut subject_tokens);
-        add_terms(&mut self.body_terms, doc_id, &mut body_tokens);
-        add_terms(&mut self.from_terms, doc_id, &mut from_tokens);
+        add_terms(&mut self.subject_terms, doc_id, subject_terms);
+        add_terms(&mut self.body_terms, doc_id, body_terms);
+        add_terms(&mut self.from_terms, doc_id, from_terms);
         let doc_id_value = doc.id.clone();
         self.slots.push(Slot {
             doc,
             deleted: false,
-            length: u32::try_from(length).unwrap_or(u32::MAX),
+            length,
         });
         self.by_id.insert(doc_id_value, doc_id);
         self.active_docs += 1;
@@ -547,23 +555,9 @@ fn df_for(source: TermSource, index: &SearchIndex, term: &str) -> usize {
     }
 }
 
-fn add_terms(target: &mut Postings, doc_id: u32, tokens: &mut [Arc<str>]) {
-    tokens.sort_unstable();
-    let mut index = 0;
-    while index < tokens.len() {
-        let term = tokens[index].as_ref();
-        let mut end = index + 1;
-        while end < tokens.len() && tokens[end].as_ref() == term {
-            end += 1;
-        }
-        target.push(
-            term,
-            Posting {
-                doc: doc_id,
-                tf: (end - index) as u32,
-            },
-        );
-        index = end;
+fn add_terms(target: &mut Postings, doc_id: u32, terms: Vec<(Arc<str>, u32)>) {
+    for (term, tf) in terms {
+        target.push(term.as_ref(), Posting { doc: doc_id, tf });
     }
 }
 
@@ -640,23 +634,37 @@ fn char_to_byte(value: &str, char_index: usize) -> usize {
 }
 
 fn tokenize(value: &str) -> Vec<Arc<str>> {
-    let mut result = Vec::with_capacity(value.len() / 6 + 4);
+    tokenize_counts(value)
+        .into_iter()
+        .map(|(term, _)| term)
+        .collect()
+}
+
+fn tokenize_counts(value: &str) -> Vec<(Arc<str>, u32)> {
+    let mut counts: ahash::AHashMap<Cow<'_, str>, u32> = ahash::AHashMap::new();
     if value.is_ascii() {
         for word in value.split(|character: char| {
             !character.is_ascii_alphanumeric() && character != '_' && character != '-'
         }) {
-            push_token(word, &mut result);
+            add_token_count(word, &mut counts);
         }
     } else {
         for word in value.unicode_words() {
-            push_token(word, &mut result);
+            add_token_count(word, &mut counts);
         }
     }
-    result
+    let mut terms: ahash::AHashMap<Arc<str>, u32> = ahash::AHashMap::new();
+    for (word, count) in counts {
+        let stemmed = stem_cached(&word, word.chars().any(is_cyrillic));
+        if !stemmed.is_empty() {
+            *terms.entry(stemmed).or_default() += count;
+        }
+    }
+    terms.into_iter().collect()
 }
 
-fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
-    let lower: Cow<'_, str> = if word.is_ascii() {
+fn add_token_count<'a>(word: &'a str, counts: &mut ahash::AHashMap<Cow<'a, str>, u32>) {
+    let lower: Cow<'a, str> = if word.is_ascii() {
         if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
             Cow::Owned(word.to_ascii_lowercase())
         } else {
@@ -665,16 +673,23 @@ fn push_token(word: &str, result: &mut Vec<Arc<str>>) {
     } else {
         Cow::Owned(word.to_lowercase())
     };
-    let trimmed = lower.trim_matches(|character: char| {
-        !character.is_alphanumeric() && character != '_' && character != '-'
-    });
-    if trimmed.len() < 2 || trimmed.len() > 64 || is_stopword(trimmed) {
+    let key = match lower {
+        Cow::Borrowed(value) => Cow::Borrowed(value.trim_matches(|character: char| {
+            !character.is_alphanumeric() && character != '_' && character != '-'
+        })),
+        Cow::Owned(value) => Cow::Owned(
+            value
+                .trim_matches(|character: char| {
+                    !character.is_alphanumeric() && character != '_' && character != '-'
+                })
+                .to_string(),
+        ),
+    };
+    if key.len() < 2 || key.len() > 64 || is_stopword(&key) || !key.chars().any(char::is_alphabetic)
+    {
         return;
     }
-    let stemmed = stem_cached(trimmed, trimmed.chars().any(is_cyrillic));
-    if !stemmed.is_empty() {
-        result.push(stemmed);
-    }
+    *counts.entry(key).or_default() += 1;
 }
 
 fn stem_cached(token: &str, cyrillic: bool) -> Arc<str> {

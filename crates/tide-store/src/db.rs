@@ -1,4 +1,5 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use dashmap::DashMap;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -192,8 +193,8 @@ impl Snapshot {
 #[derive(Clone)]
 struct ApplyContext {
     index: Arc<ShardedIndex>,
-    catalog: Arc<RwLock<HashMap<String, Location>>>,
-    changes: Arc<RwLock<HashMap<String, Vec<ChangeEntry>>>>,
+    catalog: Arc<DashMap<String, Location>>,
+    changes: Arc<DashMap<String, Vec<ChangeEntry>>>,
     folders: Arc<RwLock<HashMap<String, BTreeMap<String, Folder>>>>,
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
 }
@@ -314,8 +315,8 @@ struct DbInner {
     generation: AtomicU64,
     lanes: Vec<LaneWriter>,
     index: Arc<ShardedIndex>,
-    catalog: Arc<RwLock<HashMap<String, Location>>>,
-    changes: Arc<RwLock<HashMap<String, Vec<ChangeEntry>>>>,
+    catalog: Arc<DashMap<String, Location>>,
+    changes: Arc<DashMap<String, Vec<ChangeEntry>>>,
     folders: Arc<RwLock<HashMap<String, BTreeMap<String, Folder>>>>,
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
     blobs: Arc<BlobStore>,
@@ -535,8 +536,8 @@ impl Db {
 
         let generation = superblock.generation;
         let index = Arc::new(index);
-        let catalog = Arc::new(RwLock::new(catalog));
-        let changes = Arc::new(RwLock::new(changes));
+        let catalog = Arc::new(DashMap::from_iter(catalog));
+        let changes = Arc::new(DashMap::from_iter(changes));
         let folders = Arc::new(RwLock::new(folders));
         let blob_refs = Arc::new(RwLock::new(blob_refs));
         let apply = spawn_apply_worker(
@@ -600,7 +601,7 @@ impl Db {
     pub async fn append_message(&self, message: Message) -> Result<Receipt, StoreError> {
         message.validate()?;
         let account_id = message.account_id.clone();
-        let payload = message.encode()?;
+        let payload = encode_message(&message)?;
         let batch = NewBatch::single(Record::message(message.id.clone(), payload));
         self.append_prepared(&account_id, batch, vec![Some(message)])
             .await
@@ -609,7 +610,7 @@ impl Db {
     pub async fn append_message_fast(&self, message: Message) -> Result<Receipt, StoreError> {
         message.validate()?;
         let account_id = message.account_id.clone();
-        let payload = message.encode()?;
+        let payload = encode_message(&message)?;
         let batch = NewBatch::single(Record::message(message.id.clone(), payload));
         self.append_prepared_inner(&account_id, batch, vec![Some(message)], false)
             .await
@@ -650,7 +651,10 @@ impl Db {
                 references.push((index, blob_id));
             }
         }
-        records.push(Record::message(message_id.clone(), message.encode()?));
+        records.push(Record::message(
+            message_id.clone(),
+            encode_message(&message)?,
+        ));
         decoded.push(Some(message));
         for (index, blob_id) in references {
             records.push(Record::new(
@@ -755,7 +759,7 @@ impl Db {
                 let mut records = Vec::with_capacity(chunk.len());
                 let mut decoded = Vec::with_capacity(chunk.len());
                 for message in chunk {
-                    let payload = message.encode()?;
+                    let payload = encode_message(&message)?;
                     records.push(Record::message(message.id.clone(), payload));
                     decoded.push(Some(message));
                 }
@@ -824,7 +828,7 @@ impl Db {
                 let mut records = Vec::with_capacity(chunk.len());
                 let mut decoded = Vec::with_capacity(chunk.len());
                 for message in chunk {
-                    let payload = message.encode()?;
+                    let payload = encode_message(&message)?;
                     records.push(Record::message(message.id.clone(), payload));
                     decoded.push(Some(message));
                 }
@@ -916,7 +920,7 @@ impl Db {
     }
 
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, StoreError> {
-        let location = match self.state().catalog.read().get(id).copied() {
+        let location = match self.state().catalog.get(id).map(|entry| *entry) {
             Some(location) => location,
             None => return Ok(None),
         };
@@ -1163,17 +1167,15 @@ impl Db {
         let inner = self.state();
         let seq = inner
             .changes
-            .read()
             .get(account_id)
-            .and_then(|entries| entries.last())
-            .map_or(0, |entry| entry.seq);
+            .and_then(|entries| entries.last().map(|entry| entry.seq))
+            .unwrap_or(0);
         SyncCursor { lane, seq }
     }
 
     pub fn sync_changes(&self, account_id: &str, since_seq: u64, limit: u32) -> ChangesPage {
         let inner = self.state();
-        let changes = inner.changes.read();
-        let entries = match changes.get(account_id) {
+        let entries = match inner.changes.get(account_id) {
             Some(entries) => entries,
             None => {
                 return ChangesPage {
@@ -1200,9 +1202,8 @@ impl Db {
         let inner = self.state();
         inner
             .changes
-            .read()
             .get(account_id)
-            .cloned()
+            .map(|entries| entries.clone())
             .unwrap_or_default()
     }
 
@@ -1289,8 +1290,18 @@ impl Db {
         let snapshot = Snapshot {
             version: SNAPSHOT_VERSION,
             index: self.state().index.snapshot(),
-            catalog: self.state().catalog.read().clone(),
-            changes: self.state().changes.read().clone(),
+            catalog: self
+                .state()
+                .catalog
+                .iter()
+                .map(|entry| (entry.key().clone(), *entry.value()))
+                .collect(),
+            changes: self
+                .state()
+                .changes
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect(),
             folders: self.state().folders.read().clone(),
             blob_refs: self.state().blob_refs.read().clone(),
             lanes: positions.clone(),
@@ -1447,9 +1458,8 @@ impl Db {
         let inner = self.state();
         inner
             .catalog
-            .read()
             .get(id)
-            .copied()
+            .map(|entry| *entry)
             .ok_or_else(|| StoreError::NotFound(id.to_string()))
     }
 
@@ -1574,12 +1584,13 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
             messages.push(message);
         }
         index.insert_many(&messages);
-        let mut catalog = context.catalog.write();
-        let mut changes = context.changes.write();
         for (record_index, record) in job.batch.records.iter().enumerate() {
             let message = messages[record_index];
-            push_change(&mut changes, ChangeEntry::from_message(job.seq, message));
-            catalog.insert(
+            push_change(
+                &context.changes,
+                ChangeEntry::from_message(job.seq, message),
+            );
+            context.catalog.insert(
                 record.key.clone(),
                 Location {
                     lane_id: job.lane_id,
@@ -1591,8 +1602,6 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
         }
         return Ok(());
     }
-    let mut catalog = context.catalog.write();
-    let mut changes = context.changes.write();
     let mut folders = context.folders.write();
     let mut blob_refs = context.blob_refs.write();
     for (record_index, record) in job.batch.records.iter().enumerate() {
@@ -1603,9 +1612,12 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                     .get(record_index)
                     .and_then(Option::as_ref)
                     .ok_or_else(|| StoreError::corrupt("message was not decoded"))?;
-                push_change(&mut changes, ChangeEntry::from_message(job.seq, message));
+                push_change(
+                    &context.changes,
+                    ChangeEntry::from_message(job.seq, message),
+                );
                 index.insert(message);
-                catalog.insert(
+                context.catalog.insert(
                     record.key.clone(),
                     Location {
                         lane_id: job.lane_id,
@@ -1618,12 +1630,12 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
             KIND_DELETE => {
                 if let Some(meta) = index.get_meta(&record.key) {
                     push_change(
-                        &mut changes,
+                        &context.changes,
                         ChangeEntry::from_meta(job.seq, change_kind::DELETE, &meta),
                     );
                 }
                 index.delete(&record.key);
-                catalog.remove(&record.key);
+                context.catalog.remove(&record.key);
                 blob_refs.retain(|key, _| !key.starts_with(&format!("{}:", record.key)));
             }
             KIND_FLAGS => {
@@ -1632,7 +1644,7 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                     if let Some(meta) = index.get_meta(&record.key) {
                         let mut entry = ChangeEntry::from_meta(job.seq, change_kind::FLAGS, &meta);
                         entry.flags = flags;
-                        push_change(&mut changes, entry);
+                        push_change(&context.changes, entry);
                     }
                 }
             }
@@ -1642,7 +1654,7 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                 if let Some(meta) = index.get_meta(&record.key) {
                     let mut entry = ChangeEntry::from_meta(job.seq, change_kind::MOVE, &meta);
                     entry.mailbox = payload.mailbox.clone();
-                    push_change(&mut changes, entry);
+                    push_change(&context.changes, entry);
                 }
             }
             KIND_META if record.key.starts_with("folder:") => {
@@ -1833,7 +1845,7 @@ fn apply_batch_to_maps(
         match record.kind {
             KIND_MESSAGE => {
                 let message = Message::decode(&record.payload)?;
-                push_change(changes, ChangeEntry::from_message(seq, &message));
+                push_change_map(changes, ChangeEntry::from_message(seq, &message));
                 index.insert(&message);
                 catalog.insert(
                     record.key.clone(),
@@ -1847,7 +1859,7 @@ fn apply_batch_to_maps(
             }
             KIND_DELETE => {
                 if let Some(meta) = index.get_meta(&record.key) {
-                    push_change(
+                    push_change_map(
                         changes,
                         ChangeEntry::from_meta(seq, change_kind::DELETE, &meta),
                     );
@@ -1862,7 +1874,7 @@ fn apply_batch_to_maps(
                     if let Some(meta) = index.get_meta(&record.key) {
                         let mut entry = ChangeEntry::from_meta(seq, change_kind::FLAGS, &meta);
                         entry.flags = flags;
-                        push_change(changes, entry);
+                        push_change_map(changes, entry);
                     }
                 }
             }
@@ -1872,7 +1884,7 @@ fn apply_batch_to_maps(
                 if let Some(meta) = index.get_meta(&record.key) {
                     let mut entry = ChangeEntry::from_meta(seq, change_kind::MOVE, &meta);
                     entry.mailbox = payload.mailbox.clone();
-                    push_change(changes, entry);
+                    push_change_map(changes, entry);
                 }
             }
             KIND_META if record.key.starts_with("folder:") => {
@@ -1903,11 +1915,24 @@ fn apply_folder(folders: &mut HashMap<String, BTreeMap<String, Folder>>, folder:
     }
 }
 
-fn push_change(changes: &mut HashMap<String, Vec<ChangeEntry>>, entry: ChangeEntry) {
+fn push_change(changes: &DashMap<String, Vec<ChangeEntry>>, entry: ChangeEntry) {
     changes
         .entry(entry.account_id.clone())
         .or_default()
         .push(entry);
+}
+
+fn push_change_map(changes: &mut HashMap<String, Vec<ChangeEntry>>, entry: ChangeEntry) {
+    changes
+        .entry(entry.account_id.clone())
+        .or_default()
+        .push(entry);
+}
+
+fn encode_message(message: &Message) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::with_capacity(message.raw.len() + message.body_text.len() + 1024);
+    message.encode_to(&mut out)?;
+    Ok(out)
 }
 
 fn validate_batch(account_id: &str, batch: &NewBatch) -> Result<Vec<Option<Message>>, StoreError> {

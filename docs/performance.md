@@ -19,19 +19,19 @@ cargo run --release -p tide-store --example bench
 ## Результат на тестовой машине
 
 ```text
-messages=5000 append=131ms (38065/s) snapshot=22ms search100=2.3ms hits=5000 reopen=10ms
-same-account concurrent messages=16000 append=211ms (75696/s) apply_pending=16000
-multi-account concurrent messages=16000 append=117ms (136738/s)
+messages=5000 append=110ms (45546/s) snapshot=20ms search100=2.3ms hits=5000 reopen=9ms
+same-account concurrent messages=16000 append=155ms (103309/s) apply_pending=16000
+multi-account concurrent messages=16000 append=106ms (151225/s)
 ```
 
 | Метрика | Значение |
 |---|---|
-| durable append, один поток | ~38 000 msg/s |
-| group commit, same account | ~76 000 msg/s |
-| group commit, 8 accounts | ~137 000 msg/s |
-| snapshot 5k | ~22 мс |
+| durable append, один поток | ~45 000 msg/s |
+| group commit, same account | ~103 000 msg/s |
+| group commit, 8 accounts | ~151 000 msg/s |
+| snapshot 5k | ~20 мс |
 | поиск, 100 запросов | ~2.3 мс |
-| reopen со снапшотом | ~10 мс |
+| reopen со снапшотом | ~9 мс |
 
 Цифры зависят от диска: `RWF_DSYNC` упирается в fsync/кэш накопителя. На NVMe результаты выше, на HDD — ниже.
 
@@ -66,7 +66,11 @@ multi-account concurrent messages=16000 append=117ms (136738/s)
 28. **Кэш DKIM-файла.** PEM читается с диска один раз.
 29. **Auto-Submitted/DSN.** `is_dsn` без 8 КиБ lowercase-копии; `received_hops` только по заголовкам.
 30. **HTTP body без копии.** `send_proto`/`send_error`/вложения пишутся через `write_owned`.
-31. **Однопоточный apply.** Токенизация вынесена из-под `catalog`/`changes`, `AHashMap` для stem-кэша и stopwords, предварительный capacity для токенов. Индексация 5000 писем: ~92 → ~54 мс.
+31. **Однопоточный apply.** Токенизация вынесена из-под `catalog`/`changes`, `AHashMap` для stem-кэша и stopwords, предварительный capacity для токенов.
+32. **Подсчёт токенов до стемминга.** Повторяющиеся слова стеммятся один раз (`tokenize_counts`), числовые токены отбрасываются. Индексация 5000 писем: ~92 → ~33 мс.
+33. **DashMap для catalog/changes.** Убраны глобальные `RwLock` с горячего пути apply.
+34. **Postings без шардового хеша.** Один shard по умолчанию, FNV-хеш не считается.
+35. **`encode_message` с capacity.** `Message::encode_to` пишет в буфер, рассчитанный по `raw + body`.
 
 ## Узкие места
 
