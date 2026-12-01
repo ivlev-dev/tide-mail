@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use monoio::net::TcpListener;
 use silent_protocol::SilentProto;
 use tide_core::parse_message;
@@ -22,6 +23,8 @@ use crate::net::{BufferedConn, Conn};
 
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_HEADERS: usize = 64 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub async fn serve_http(app: Arc<App>, listener: TcpListener, use_tls: bool) {
     loop {
@@ -44,8 +47,13 @@ pub async fn serve_http(app: Arc<App>, listener: TcpListener, use_tls: bool) {
                     } else {
                         Conn::plain(stream)
                     };
-                    if let Err(error) = handle_connection(app, conn, peer).await {
-                        eprintln!("http {peer}: {error}");
+                    let result = std::panic::AssertUnwindSafe(handle_connection(app, conn, peer))
+                        .catch_unwind()
+                        .await;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("http {peer}: {error}"),
+                        Err(_) => eprintln!("http {peer}: connection task panicked"),
                     }
                 });
             }
@@ -119,11 +127,18 @@ async fn handle_connection(
 }
 
 async fn read_request(conn: &mut BufferedConn) -> std::io::Result<Option<HttpRequest>> {
-    let headers_bytes = match conn.read_headers(MAX_HEADERS).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let headers_bytes =
+        match monoio::time::timeout(HEADER_READ_TIMEOUT, conn.read_headers(MAX_HEADERS)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "header read timed out",
+                ));
+            }
+        };
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
     request
@@ -157,7 +172,9 @@ async fn read_request(conn: &mut BufferedConn) -> std::io::Result<Option<HttpReq
         connection == "keep-alive"
     };
     conn.set_keep_alive(keep_alive);
-    let body = conn.read_exact(content_length, MAX_BODY).await?;
+    let body = monoio::time::timeout(BODY_READ_TIMEOUT, conn.read_exact(content_length, MAX_BODY))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timed out"))??;
     Ok(Some(HttpRequest {
         method,
         path: path.split('?').next().unwrap_or("/").to_string(),
@@ -440,29 +457,39 @@ async fn route(
             .path
             .trim_start_matches("/v1/attachments/")
             .splitn(2, '/');
-        let message_id = parts.next().unwrap_or_default();
-        let attachment_id = parts.next().unwrap_or_default();
-        let message = app
-            .db
-            .get_message(message_id)?
-            .ok_or_else(|| ApiError::not_found("message not found"))?;
-        if message.account_id != account.id {
-            return Err(ApiError::not_found("message not found"));
-        }
+        let message_id = parts.next().unwrap_or_default().to_string();
+        let attachment_id = parts.next().unwrap_or_default().to_string();
         let index = attachment_id
             .parse::<usize>()
             .map_err(|_| ApiError::bad_request("invalid attachment id"))?;
-        let attachment = message
-            .attachments
-            .get(index)
-            .ok_or_else(|| ApiError::not_found("attachment not found"))?;
-        let data = app
-            .db
-            .get_attachment(message_id, index)
-            .await
-            .map_err(|error| ApiError::internal(error.to_string()))?
-            .ok_or_else(|| ApiError::not_found("attachment not found"))?;
-        return send_attachment(conn, attachment, data)
+        let db = app.db.clone();
+        let account_id = account.id.clone();
+        let fetched = monoio::spawn_blocking(
+            move || -> Result<Option<(tide_core::Attachment, Vec<u8>)>, tide_store::StoreError> {
+                let Some(message) = db.get_message(&message_id)? else {
+                    return Ok(None);
+                };
+                if message.account_id != account_id {
+                    return Ok(None);
+                }
+                let Some(attachment) = message.attachments.get(index).cloned() else {
+                    return Ok(None);
+                };
+                let Some(data) = futures::executor::block_on(db.get_attachment(&message_id, index))?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some((attachment, data)))
+            },
+        )
+        .await;
+        let (attachment, data) = match fetched {
+            Ok(Ok(Some(value))) => value,
+            Ok(Ok(None)) => return Err(ApiError::not_found("message or attachment not found")),
+            Ok(Err(error)) => return Err(ApiError::internal(error.to_string())),
+            Err(_) => return Err(ApiError::internal("attachment task canceled")),
+        };
+        return send_attachment(conn, &attachment, data)
             .await
             .map_err(|error| ApiError::internal(error.to_string()));
     }
@@ -621,13 +648,22 @@ async fn route(
         ("POST", "/v1/messages/get") => {
             let request = GetMessageRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
-            let message = app
-                .db
-                .get_message(&request.id)?
-                .ok_or_else(|| ApiError::not_found("message not found"))?;
-            if message.account_id != account.id {
-                return Err(ApiError::not_found("message not found"));
-            }
+            let db = app.db.clone();
+            let id = request.id.clone();
+            let account_id = account.id.clone();
+            let fetched = monoio::spawn_blocking(move || {
+                let message = db.get_message(&id)?;
+                Ok::<_, tide_store::StoreError>(
+                    message.filter(|message| message.account_id == account_id),
+                )
+            })
+            .await;
+            let message = match fetched {
+                Ok(Ok(Some(message))) => message,
+                Ok(Ok(None)) => return Err(ApiError::not_found("message not found")),
+                Ok(Err(error)) => return Err(ApiError::from(error)),
+                Err(_) => return Err(ApiError::internal("message task canceled")),
+            };
             send_proto(
                 conn,
                 200,
@@ -667,9 +703,9 @@ async fn route(
             let hits = app.db.search(&query);
             let mut proto_hits = Vec::new();
             for hit in &hits {
-                if let Ok(Some(message)) = app.db.get_message(&hit.id) {
+                if let Some(meta) = app.db.get_message_meta(&hit.id) {
                     proto_hits.push(ProtoSearchHit {
-                        message: message_to_meta(&message),
+                        message: doc_meta_to_proto(&meta),
                         score: hit.score,
                         snippet: hit.snippet.clone(),
                     });
@@ -754,6 +790,7 @@ async fn route(
             if request.raw.is_empty() {
                 return Err(ApiError::bad_request("empty message"));
             }
+            validate_envelope(&request.envelope_from, &request.envelope_to)?;
             let (message_id, queued) = send_raw(
                 app,
                 &account,
@@ -779,6 +816,7 @@ async fn route(
             if attachment_bytes > 64 * 1024 * 1024 {
                 return Err(ApiError::too_large("attachments are too large"));
             }
+            validate_envelope(&request.envelope_from, &request.envelope_to)?;
             let raw = crate::mime_build::build_message(
                 &account.email,
                 &request.envelope_to,
@@ -935,6 +973,21 @@ fn ensure_account(account: &Account, requested: &str) -> Result<(), ApiError> {
     } else {
         Err(ApiError::unauthorized("account mismatch"))
     }
+}
+
+fn validate_envelope(from: &str, to: &[String]) -> Result<(), ApiError> {
+    if !from.is_empty() {
+        tide_smtp::address::validate_address(from, true)
+            .map_err(|error| ApiError::bad_request(format!("invalid sender address: {error}")))?;
+    }
+    if to.is_empty() {
+        return Err(ApiError::bad_request("no recipients"));
+    }
+    for recipient in to {
+        tide_smtp::address::validate_address(recipient, true)
+            .map_err(|error| ApiError::bad_request(format!("invalid recipient address: {error}")))?;
+    }
+    Ok(())
 }
 
 fn bearer_token(request: &HttpRequest) -> Option<String> {

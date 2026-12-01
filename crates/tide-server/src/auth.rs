@@ -110,8 +110,13 @@ impl Registry {
 
     pub fn issue_token(&self, account_id: &str) -> String {
         let token = Uuid::new_v4().to_string();
-        let expires_at = now_millis() / 1000 + self.token_ttl_seconds;
-        self.tokens.write().insert(
+        let now = now_millis() / 1000;
+        let expires_at = now + self.token_ttl_seconds;
+        let mut tokens = self.tokens.write();
+        if tokens.len() >= 4096 {
+            tokens.retain(|_, entry| entry.expires_at > now);
+        }
+        tokens.insert(
             token.clone(),
             Token {
                 account_id: account_id.to_string(),

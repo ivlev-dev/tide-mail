@@ -58,6 +58,17 @@ impl RateLimiter {
         }
         let now = Instant::now();
         let mut state = self.state.lock();
+        if state.len() > 4096 {
+            state.retain(|_, entries| {
+                while entries
+                    .front()
+                    .is_some_and(|instant| now.duration_since(*instant) > window)
+                {
+                    entries.pop_front();
+                }
+                !entries.is_empty()
+            });
+        }
         let entries = state.entry(key.to_string()).or_default();
         while entries
             .front()
@@ -78,6 +89,7 @@ impl RateLimiter {
 struct AuthFailureState {
     failures: u32,
     locked_until: Option<Instant>,
+    last_seen: Instant,
 }
 
 pub struct AuthGuard {
@@ -99,6 +111,17 @@ impl AuthGuard {
         format!("{ip}|{}", account.to_ascii_lowercase())
     }
 
+    fn sweep(&self, state: &mut HashMap<String, AuthFailureState>) {
+        if state.len() <= 4096 {
+            return;
+        }
+        let now = Instant::now();
+        state.retain(|_, entry| {
+            entry.locked_until.is_some_and(|until| until > now)
+                || now.duration_since(entry.last_seen) < Duration::from_secs(3600)
+        });
+    }
+
     pub fn is_allowed(&self, ip: IpAddr, account: &str) -> bool {
         let key = Self::key(ip, account);
         let state = self.state.lock();
@@ -115,10 +138,13 @@ impl AuthGuard {
     pub fn record_failure(&self, ip: IpAddr, account: &str) {
         let key = Self::key(ip, account);
         let mut state = self.state.lock();
+        self.sweep(&mut state);
         let entry = state.entry(key).or_insert(AuthFailureState {
             failures: 0,
             locked_until: None,
+            last_seen: Instant::now(),
         });
+        entry.last_seen = Instant::now();
         entry.failures = entry.failures.saturating_add(1);
         if entry.failures >= self.max_failures {
             entry.locked_until = Some(Instant::now() + self.lockout);
@@ -184,6 +210,7 @@ pub struct SecurityState {
     pub http_rpm: u32,
     pub smtp_cpm: u32,
     pub smtp_commands_pm: u32,
+    pub smtp_auth_pm: u32,
     pub sync_fpm: u32,
 }
 
@@ -210,6 +237,7 @@ impl SecurityState {
             http_rpm: config.http_requests_per_minute,
             smtp_cpm: config.smtp_connections_per_minute,
             smtp_commands_pm: config.smtp_commands_per_minute,
+            smtp_auth_pm: config.smtp_auth_attempts_per_minute,
             sync_fpm: config.sync_frames_per_minute,
         })
     }

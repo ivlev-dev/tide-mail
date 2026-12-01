@@ -16,6 +16,11 @@ pub fn build_message(
             return Err("header injection".into());
         }
     }
+    for recipient in to {
+        if recipient.contains('\r') || recipient.contains('\n') {
+            return Err("header injection".into());
+        }
+    }
     for attachment in attachments {
         if attachment.filename.contains('\r') || attachment.filename.contains('\n') {
             return Err("header injection".into());
@@ -129,6 +134,22 @@ fn now_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_header_injection() {
+        assert!(
+            build_message(
+                "alice@mail.local",
+                &["bob@example.com\r\nBcc: evil@example.com".into()],
+                "Hi",
+                "body",
+                None,
+                &[]
+            )
+            .is_err()
+        );
+        assert!(build_message("alice@mail.local\nX: y", &[], "Hi", "body", None, &[]).is_err());
+    }
 
     #[test]
     fn builds_attachment_message() {

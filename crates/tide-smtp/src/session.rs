@@ -836,10 +836,10 @@ fn decode_plain(value: &str) -> Option<(String, String)> {
     if parts.len() < 3 {
         return None;
     }
-    let username = parts
-        .iter()
-        .take(parts.len() - 1)
-        .find(|part| !part.is_empty())?;
+    let username = parts[parts.len() - 2];
+    if username.is_empty() {
+        return None;
+    }
     let secret = parts.last()?;
     Some((
         String::from_utf8_lossy(username).to_string(),
@@ -1214,6 +1214,16 @@ mod tests {
         session.feed_line(b"0123456789");
         let actions = session.feed_line(b".");
         assert_eq!(replies(&actions)[0].code, 552);
+    }
+
+    #[test]
+    fn auth_plain_uses_authcid_not_authzid() {
+        let encoded = BASE64.encode("admin\0alice\0secret");
+        let (username, secret) = decode_plain(&encoded).unwrap();
+        assert_eq!(username, "alice");
+        assert_eq!(secret, "secret");
+        assert!(decode_plain(&BASE64.encode("\0\0secret")).is_none());
+        assert!(decode_plain(&BASE64.encode("alice\0secret")).is_none());
     }
 
     #[test]

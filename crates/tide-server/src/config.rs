@@ -87,6 +87,8 @@ pub struct ServerSettings {
     pub smtp_connections_per_minute: u32,
     #[serde(default = "default_smtp_commands_pm")]
     pub smtp_commands_per_minute: u32,
+    #[serde(default = "default_smtp_auth_pm")]
+    pub smtp_auth_attempts_per_minute: u32,
     #[serde(default = "default_sync_fpm")]
     pub sync_frames_per_minute: u32,
     #[serde(default = "default_auth_failures")]
@@ -121,6 +123,10 @@ fn default_smtp_cpm() -> u32 {
 
 fn default_smtp_commands_pm() -> u32 {
     2400
+}
+
+fn default_smtp_auth_pm() -> u32 {
+    10
 }
 
 fn default_sync_fpm() -> u32 {
@@ -180,6 +186,7 @@ impl Default for ServerSettings {
             http_requests_per_minute: default_http_rpm(),
             smtp_connections_per_minute: default_smtp_cpm(),
             smtp_commands_per_minute: default_smtp_commands_pm(),
+            smtp_auth_attempts_per_minute: default_smtp_auth_pm(),
             sync_frames_per_minute: default_sync_fpm(),
             auth_failures_before_lockout: default_auth_failures(),
             auth_lockout_seconds: default_auth_lockout(),
