@@ -19,19 +19,19 @@ cargo run --release -p tide-store --example bench
 ## Результат на тестовой машине
 
 ```text
-messages=5000 append=134ms (37342/s) snapshot=13ms search100=2.0ms hits=5000 reopen=8ms
-same-account concurrent messages=16000 append=215ms (74491/s) apply_pending=16000
-multi-account concurrent messages=16000 append=116ms (138189/s)
+messages=5000 append=144ms (34651/s) snapshot=22ms search100=2.2ms hits=5000 reopen=10ms
+same-account concurrent messages=16000 append=253ms (63277/s) apply_pending=16000
+multi-account concurrent messages=16000 append=129ms (123999/s)
 ```
 
 | Метрика | Значение |
 |---|---|
-| durable append, один поток | ~37 000 msg/s |
-| group commit, same account | ~72 000 msg/s |
-| group commit, 8 accounts | ~107 000 msg/s |
-| snapshot 5k | ~13 мс |
-| поиск, 100 запросов | ~2 мс |
-| reopen со снапшотом | ~8 мс |
+| durable append, один поток | ~35 000 msg/s |
+| group commit, same account | ~63 000 msg/s |
+| group commit, 8 accounts | ~124 000 msg/s |
+| snapshot 5k | ~22 мс |
+| поиск, 100 запросов | ~2.2 мс |
+| reopen со снапшотом | ~10 мс |
 
 Цифры зависят от диска: `RWF_DSYNC` упирается в fsync/кэш накопителя. На NVMe результаты выше, на HDD — ниже.
 
@@ -53,8 +53,7 @@ multi-account concurrent messages=16000 append=116ms (138189/s)
 14. **API stats без клонирования.** `account_stats` больше не копирует тела всех писем аккаунта при каждом list/mailboxes.
 15. **pwritev2 + RWF_DSYNC.** Lane-запись ушла с io_uring-SQE на прямой `pwritev2`, сеть остаётся на io_uring. Это дало ~17% на append.
 16. **Кэш поисковых запросов.** 512 запросов на шард с инвалидацией по версии; повторные запросы ~20 мкс.
-17. **mimalloc.** Глобальный аллокатор для сервера и бенчмарков: +15–25% на append/index.
-18. **ahash.** Postings и `by_id` переведены на `AHashMap`; индексация 65 → 62 мс на 5000 писем.
+17. **ahash.** Postings и `by_id` переведены на `AHashMap` для более быстрого хеширования терминов.
 19. **Без промежуточного буфера батча.** `encode_batch` пишет records прямо в итоговый буфер; убраны `records_buf` и копия.
 20. **Без копии payload.** `encode_record` не клонирует payload, если zstd не применяется.
 21. **writev вместо склейки.** Lane-группа пишется одним `pwritev2` по iovec, без сборки общего `Vec`.

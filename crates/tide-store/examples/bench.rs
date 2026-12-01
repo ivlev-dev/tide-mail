@@ -1,9 +1,6 @@
 use std::time::Instant;
 
 use tide_core::{Address, Message};
-
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use tide_store::{Db, Durability, SearchQuery, StoreOptions};
 
 fn main() {

@@ -28,7 +28,6 @@ io-uring = "0.7"
 libc = "0.2"
 mail-parser = { version = "1", features = ["full_encoding"] }
 memmap2 = "0.9"
-mimalloc = "0.1"
 parking_lot = "0.12"
 bytes = "1"
 object_store = { version = "0.14", features = ["aws"] }
