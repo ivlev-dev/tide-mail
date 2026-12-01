@@ -37,6 +37,7 @@
 | `http_requests_per_minute` | u32 | лимит HTTP-запросов на IP |
 | `smtp_connections_per_minute` | u32 | лимит SMTP-соединений на IP |
 | `smtp_commands_per_minute` | u32 | лимит SMTP-команд на IP |
+| `smtp_auth_attempts_per_minute` | u32 | лимит попыток SMTP AUTH на IP (по умолчанию 10) |
 | `sync_frames_per_minute` | u32 | лимит sync-кадров на IP |
 | `auth_failures_before_lockout` | u32 | неудачных AUTH до блокировки |
 | `auth_lockout_seconds` | u64 | длительность блокировки AUTH |
