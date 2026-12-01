@@ -189,7 +189,12 @@ impl Reports {
 
     fn flush_dmarc(&self, outbound: &OutboundQueue) -> usize {
         let path = self.dir.join("dmarc.jsonl");
-        let Ok(raw) = read_to_string(&path) else {
+        let processing = self.dir.join("dmarc.processing");
+        if std::fs::rename(&path, &processing).is_err() {
+            return 0;
+        }
+        let Ok(raw) = read_to_string(&processing) else {
+            let _ = std::fs::remove_file(&processing);
             return 0;
         };
         let events: Vec<DmarcEvent> = raw
@@ -197,38 +202,51 @@ impl Reports {
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
         if events.is_empty() {
+            let _ = std::fs::remove_file(&processing);
             return 0;
         }
         let mut groups: BTreeMap<(String, String), Vec<DmarcEvent>> = BTreeMap::new();
         for event in events {
-            let key = (event.domain.clone(), event.rua.join(","));
-            groups.entry(key).or_default().push(event);
+            for address in &event.rua {
+                if !valid_report_address(address) {
+                    continue;
+                }
+                groups
+                    .entry((event.domain.clone(), address.clone()))
+                    .or_default()
+                    .push(event.clone());
+            }
         }
         let mut sent = 0;
-        for ((domain, rua), records) in groups {
+        for ((domain, recipient), records) in groups {
             let xml = build_dmarc_xml(&self.hostname, &domain, &records);
             let report_id = format!("{}-{}", domain, crate::auth::now_millis());
             let raw = build_report_message(
                 &self.hostname,
-                &rua,
+                &recipient,
                 &format!("Report domain: {domain} Submitter: {}", self.hostname),
                 &report_id,
                 "application/xml",
                 &xml,
             );
-            let mut job = OutboundQueue::job("", &rua, raw);
+            let mut job = OutboundQueue::job("", &recipient, raw);
             job.message_id = report_id;
             if outbound.enqueue(job) {
                 sent += 1;
             }
         }
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(processing);
         sent
     }
 
     fn flush_tls(&self, outbound: &OutboundQueue) -> usize {
         let path = self.dir.join("tlsrpt.jsonl");
-        let Ok(raw) = read_to_string(&path) else {
+        let processing = self.dir.join("tlsrpt.processing");
+        if std::fs::rename(&path, &processing).is_err() {
+            return 0;
+        }
+        let Ok(raw) = read_to_string(&processing) else {
+            let _ = std::fs::remove_file(&processing);
             return 0;
         };
         let events: Vec<TlsEvent> = raw
@@ -236,34 +254,50 @@ impl Reports {
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
         if events.is_empty() {
+            let _ = std::fs::remove_file(&processing);
             return 0;
         }
         let mut groups: BTreeMap<(String, String), Vec<TlsEvent>> = BTreeMap::new();
         for event in events {
-            let key = (event.domain.clone(), event.rua.join(","));
-            groups.entry(key).or_default().push(event);
+            for address in &event.rua {
+                if !valid_report_address(address) {
+                    continue;
+                }
+                groups
+                    .entry((event.domain.clone(), address.clone()))
+                    .or_default()
+                    .push(event.clone());
+            }
         }
         let mut sent = 0;
-        for ((domain, rua), records) in groups {
+        for ((domain, recipient), records) in groups {
             let body = build_tlsrpt_json(&self.hostname, &domain, &records);
             let report_id = format!("{}-{}", domain, crate::auth::now_millis());
             let raw = build_report_message(
                 &self.hostname,
-                &rua,
+                &recipient,
                 &format!("Report domain: {domain} Submitter: {}", self.hostname),
                 &report_id,
                 "application/tlsrpt+json",
                 &body,
             );
-            let mut job = OutboundQueue::job("", &rua, raw);
+            let mut job = OutboundQueue::job("", &recipient, raw);
             job.message_id = report_id;
             if outbound.enqueue(job) {
                 sent += 1;
             }
         }
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(processing);
         sent
     }
+}
+
+pub fn valid_report_address(address: &str) -> bool {
+    address.len() <= 254
+        && address.contains('@')
+        && !address
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 pub fn dmarc_failure_message(

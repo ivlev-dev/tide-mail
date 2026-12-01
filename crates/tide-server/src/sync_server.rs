@@ -1,6 +1,7 @@
 use silent_protocol::SilentProto;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use monoio::net::{TcpListener, TcpStream};
 use parking_lot::RwLock;
 use tide_proto::{
@@ -273,10 +274,19 @@ pub async fn serve_sync(app: Arc<App>, listener: TcpListener, use_tls: bool) {
                 let app = Arc::clone(&app);
                 let backend = Arc::clone(&backend);
                 monoio::spawn(async move {
-                    if let Err(error) =
-                        handle_connection(app, backend, stream, use_tls, peer.ip()).await
-                    {
-                        eprintln!("sync {peer}: {error}");
+                    let result = std::panic::AssertUnwindSafe(handle_connection(
+                        app,
+                        backend,
+                        stream,
+                        use_tls,
+                        peer.ip(),
+                    ))
+                    .catch_unwind()
+                    .await;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("sync {peer}: {error}"),
+                        Err(_) => eprintln!("sync {peer}: connection task panicked"),
                     }
                 });
             }
@@ -330,8 +340,16 @@ async fn handle_connection(
         {
             return Ok(());
         }
-        let Some(frame) = read_frame(&mut conn).await? else {
-            return Ok(());
+        let frame = match monoio::time::timeout(
+            std::time::Duration::from_secs(300),
+            read_frame(&mut conn),
+        )
+        .await
+        {
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(()),
         };
         let handle = monoio::spawn_blocking(move || {
             let frames = session.handle(frame);

@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+use hickory_resolver::{Resolver, TokioResolver};
 use tokio::runtime::Runtime;
 
 pub fn shared() -> &'static Runtime {
@@ -10,5 +11,15 @@ pub fn shared() -> &'static Runtime {
             .enable_all()
             .build()
             .expect("shared tokio runtime")
+    })
+}
+
+pub fn resolver() -> &'static TokioResolver {
+    static RESOLVER: OnceLock<TokioResolver> = OnceLock::new();
+    RESOLVER.get_or_init(|| {
+        Resolver::builder_tokio()
+            .expect("system DNS configuration")
+            .build()
+            .expect("DNS resolver")
     })
 }

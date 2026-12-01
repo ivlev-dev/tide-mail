@@ -50,6 +50,17 @@ fn main() {
             }
         }
     }
+    if config.server.dane {
+        eprintln!(
+            "warning: DANE включён, но DNSSEC-валидация не выполняется; TLSA-записи доверяются как есть"
+        );
+    }
+    if config.server.lane_capacity_mb < 64 {
+        eprintln!(
+            "warning: lane_capacity_mb={} меньше максимального размера батча (64 МиБ); крупные письма не смогут сохраниться",
+            config.server.lane_capacity_mb
+        );
+    }
     let store_options = {
         let options = StoreOptions::default()
             .with_data_lanes(config.server.data_lanes)
@@ -255,9 +266,12 @@ fn main() {
 }
 
 fn run_worker(app: Arc<App>, worker_index: usize) {
+    let blocking_threads = std::thread::available_parallelism()
+        .map(|value| value.get().clamp(4, 16))
+        .unwrap_or(4);
     let mut runtime = RuntimeBuilder::<monoio::IoUringDriver>::new()
         .enable_all()
-        .attach_thread_pool(Box::new(DefaultThreadPool::new(4)))
+        .attach_thread_pool(Box::new(DefaultThreadPool::new(blocking_threads)))
         .build()
         .expect("io_uring runtime");
     runtime.block_on(async move {

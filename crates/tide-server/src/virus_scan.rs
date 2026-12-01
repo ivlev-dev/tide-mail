@@ -1,9 +1,11 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::AntivirusSettings;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct VirusScanner {
     settings: AntivirusSettings,
@@ -77,14 +79,46 @@ fn scan_command(command: &str, raw: &[u8]) -> Result<(), String> {
     if let Some(stdin) = child.stdin.as_mut() {
         stdin.write_all(raw).map_err(|error| error.to_string())?;
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
+    let output = wait_with_timeout(child, COMMAND_TIMEOUT)?;
     let text = String::from_utf8_lossy(&output.stdout);
     if text.contains("FOUND") || !output.status.success() {
         return Err(format!("infected: {}", text.trim()));
     }
     Ok(())
+}
+
+pub(crate) fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        if let Some(stream) = stdout.as_mut() {
+            let _ = stream.read_to_end(&mut data);
+        }
+        data
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = reader.join().unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err("command timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -95,5 +129,26 @@ mod tests {
     fn disabled_scanner_is_noop() {
         let scanner = VirusScanner::new(AntivirusSettings::default());
         assert!(scanner.scan(b"data").is_ok());
+    }
+
+    #[test]
+    fn command_timeout_kills_process() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let started = Instant::now();
+        let result = wait_with_timeout(child, Duration::from_millis(200));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn command_output_is_collected() {
+        let child = Command::new("echo")
+            .arg("ok")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = wait_with_timeout(child, Duration::from_secs(5)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }

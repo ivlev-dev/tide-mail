@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use memmap2::{Mmap, MmapOptions};
 use parking_lot::RwLock;
@@ -329,6 +329,14 @@ struct DbInner {
 pub struct Db {
     inner: Arc<arc_swap::ArcSwap<DbInner>>,
     gate: Arc<async_lock::RwLock<()>>,
+    compacting: Arc<AtomicBool>,
+    last_snapshot: Arc<parking_lot::Mutex<Option<SnapshotMarker>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotMarker {
+    version: u64,
+    lanes: Vec<(u16, u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -570,6 +578,8 @@ impl Db {
         Ok(Self {
             inner: Arc::new(arc_swap::ArcSwap::from_pointee(inner)),
             gate: Arc::new(async_lock::RwLock::new(())),
+            compacting: Arc::new(AtomicBool::new(false)),
+            last_snapshot: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -873,8 +883,35 @@ impl Db {
     ) -> Result<Receipt, StoreError> {
         let _gate = self.gate.read().await;
         let lane = self.lane_for_account(account_id);
-        self.commit_lane_locked(lane, batch, decoded_messages, wait_apply)
-            .await
+        let result = self
+            .commit_lane_locked(lane, batch, decoded_messages, wait_apply)
+            .await;
+        if let Err(error) = &result {
+            self.maybe_autocompact(error);
+        }
+        result
+    }
+
+    fn maybe_autocompact(&self, error: &StoreError) {
+        if !matches!(error, StoreError::LaneFull { .. }) {
+            return;
+        }
+        if self.compacting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let db = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tide-auto-compact".into())
+            .spawn(move || {
+                eprintln!("store: lane is full, starting automatic compaction");
+                if let Err(error) = futures::executor::block_on(db.compact()) {
+                    eprintln!("store: automatic compaction failed: {error}");
+                }
+                db.compacting.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.compacting.store(false, Ordering::SeqCst);
+        }
     }
 
     async fn commit_lane_locked(
@@ -1272,7 +1309,11 @@ impl Db {
 
     pub async fn snapshot(&self) -> Result<(), StoreError> {
         let _guard = self.gate.write().await;
-        self.snapshot_locked().await
+        let result = self.snapshot_locked().await;
+        if let Err(error) = &result {
+            self.maybe_autocompact(error);
+        }
+        result
     }
 
     async fn snapshot_locked(&self) -> Result<(), StoreError> {
@@ -1286,6 +1327,16 @@ impl Db {
                 head: info.head,
                 seq: info.seq.saturating_sub(1),
             });
+        }
+        let marker = SnapshotMarker {
+            version: self.state().index.version(),
+            lanes: positions
+                .iter()
+                .map(|position| (position.lane, position.head, position.seq))
+                .collect(),
+        };
+        if self.last_snapshot.lock().as_ref() == Some(&marker) {
+            return Ok(());
         }
         let snapshot = Snapshot {
             version: SNAPSHOT_VERSION,
@@ -1306,7 +1357,7 @@ impl Db {
             blob_refs: self.state().blob_refs.read().clone(),
             lanes: positions.clone(),
         };
-        let bytes = snapshot.encode()?;
+        let bytes = encode_snapshot(snapshot).await?;
         let id = next_snapshot_id();
         let index_lane = self.state().lanes[INDEX_LANE as usize].clone();
         let chunk_count = bytes.len().div_ceil(SNAPSHOT_CHUNK_SIZE).max(1) as u32;
@@ -1342,7 +1393,9 @@ impl Db {
                 .set_checkpoint(position.head, position.seq)
                 .await?;
         }
-        self.persist_superblock()
+        self.persist_superblock()?;
+        *self.last_snapshot.lock() = Some(marker);
+        Ok(())
     }
 
     pub async fn gc_blobs(&self, grace: std::time::Duration) -> Result<usize, StoreError> {
@@ -1491,8 +1544,19 @@ impl Db {
     }
 }
 
-fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {
-    let workers = std::thread::available_parallelism()
+async fn encode_snapshot(snapshot: Snapshot) -> Result<Vec<u8>, StoreError> {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("tide-snapshot-encode".into())
+        .spawn(move || {
+            let _ = tx.send(snapshot.encode());
+        })
+        .map_err(StoreError::Io)?;
+    rx.await
+        .map_err(|_| StoreError::Internal("snapshot encode worker stopped".into()))?
+}
+
+fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {    let workers = std::thread::available_parallelism()
         .map(|value| value.get().clamp(1, 8))
         .unwrap_or(1);
     let mut txs = Vec::with_capacity(workers);
@@ -1915,18 +1979,25 @@ fn apply_folder(folders: &mut HashMap<String, BTreeMap<String, Folder>>, folder:
     }
 }
 
+const MAX_CHANGES_PER_ACCOUNT: usize = 100_000;
+
 fn push_change(changes: &DashMap<String, Vec<ChangeEntry>>, entry: ChangeEntry) {
-    changes
-        .entry(entry.account_id.clone())
-        .or_default()
-        .push(entry);
+    let mut entries = changes.entry(entry.account_id.clone()).or_default();
+    entries.push(entry);
+    trim_changes(&mut entries);
 }
 
 fn push_change_map(changes: &mut HashMap<String, Vec<ChangeEntry>>, entry: ChangeEntry) {
-    changes
-        .entry(entry.account_id.clone())
-        .or_default()
-        .push(entry);
+    let entries = changes.entry(entry.account_id.clone()).or_default();
+    entries.push(entry);
+    trim_changes(entries);
+}
+
+fn trim_changes(entries: &mut Vec<ChangeEntry>) {
+    if entries.len() > MAX_CHANGES_PER_ACCOUNT {
+        let keep = MAX_CHANGES_PER_ACCOUNT / 2;
+        entries.drain(..entries.len() - keep);
+    }
 }
 
 fn encode_message(message: &Message) -> Result<Vec<u8>, StoreError> {
@@ -2432,5 +2503,112 @@ mod tests {
         let db = Db::open(&path, options()).unwrap();
         assert!(db.get_message("1").unwrap().is_some());
         assert!(db.get_message("2").unwrap().is_none());
+    }
+
+    fn bulky_body(len: usize) -> String {
+        let mut state = 0x12345678u64;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (b'a' + ((state >> 33) % 26) as u8) as char
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lane_full_triggers_autocompaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(
+            &path,
+            options().with_data_lanes(1).with_lane_capacity(4 * 1024 * 1024),
+        )
+        .unwrap();
+        let body = bulky_body(600 * 1024);
+        let mut ids = Vec::new();
+        let mut full = false;
+        for index in 0..12 {
+            let id = format!("m{index}");
+            match db.append_message_blocking(message(&id, "alice", "Fill", &body)) {
+                Ok(_) => ids.push(id),
+                Err(StoreError::LaneFull { .. }) => {
+                    full = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected {error}"),
+            }
+        }
+        assert!(full, "lane should fill up");
+        for id in &ids[2..] {
+            futures::executor::block_on(db.delete_message(id)).unwrap();
+        }
+        let _ = db.append_message_blocking(message("trigger", "alice", "Fill", &body));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match db.append_message_blocking(message("after", "alice", "Fill", "small")) {
+                Ok(_) => break,
+                Err(StoreError::LaneFull { .. }) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "auto-compaction did not finish in time"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(error) => panic!("unexpected {error}"),
+            }
+        }
+        assert!(db.get_message("m0").unwrap().is_some());
+        assert!(db.get_message("m1").unwrap().is_some());
+        assert!(db.get_message("m5").unwrap().is_none());
+        assert!(db.get_message("after").unwrap().is_some());
+    }
+
+    #[test]
+    fn change_log_is_bounded() {
+        let mut changes: HashMap<String, Vec<ChangeEntry>> = HashMap::new();
+        for seq in 0..(MAX_CHANGES_PER_ACCOUNT as u64 + 10) {
+            push_change_map(
+                &mut changes,
+                ChangeEntry {
+                    account_id: "alice".into(),
+                    kind: change_kind::UPSERT,
+                    message_id: format!("m{seq}"),
+                    seq,
+                    message_id_header: String::new(),
+                    thread_id: String::new(),
+                    mailbox: "INBOX".into(),
+                    subject: String::new(),
+                    from: Vec::new(),
+                    to: Vec::new(),
+                    cc: Vec::new(),
+                    date: 0,
+                    flags: 0,
+                    size: 0,
+                    snippet: String::new(),
+                    deleted: false,
+                },
+            );
+        }
+        let entries = &changes["alice"];
+        assert!(entries.len() <= MAX_CHANGES_PER_ACCOUNT);
+        assert_eq!(entries.last().unwrap().seq, MAX_CHANGES_PER_ACCOUNT as u64 + 9);
+    }
+
+    #[test]
+    fn snapshot_skips_unchanged_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Hello", "world"))
+            .unwrap();
+        futures::executor::block_on(db.snapshot()).unwrap();
+        let marker = db.last_snapshot.lock().clone();
+        assert!(marker.is_some());
+        futures::executor::block_on(db.snapshot()).unwrap();
+        assert_eq!(db.last_snapshot.lock().clone(), marker);
+        db.append_message_blocking(message("2", "alice", "Second", "body"))
+            .unwrap();
+        futures::executor::block_on(db.snapshot()).unwrap();
+        assert_ne!(db.last_snapshot.lock().clone(), marker);
     }
 }

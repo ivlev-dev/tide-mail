@@ -1,14 +1,14 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs;
-use std::net::TcpStream;
+use std::io::Write as IoWrite;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, unbounded};
-use hickory_resolver::Resolver;
 use mail_auth::MessageAuthenticator;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -303,6 +303,15 @@ fn deliver_by_mode(job: &OutboundJob) -> char {
         .unwrap_or('R')
 }
 
+const MAX_JOB_AGE_SECS: i64 = 5 * 24 * 3600;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DELAYED_DSN_ATTEMPT: u32 = 8;
+
+fn retry_delay_secs(attempt: u32) -> u64 {
+    let shift = attempt.saturating_sub(1).min(8);
+    (60u64 << shift).min(4 * 3600)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver_with_retry(
     hostname: &str,
@@ -417,13 +426,20 @@ fn deliver_with_retry(
                 );
             }
             let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
+            sync_dir(dir);
         }
         Err(failure) => {
             eprintln!(
                 "outbound {} -> {} attempt {attempt}: {}",
                 job.from, job.to, failure.message
             );
-            if attempt < 3 {
+            let created = if job.created_at > 0 {
+                job.created_at
+            } else {
+                now_secs()
+            };
+            let age = now_secs().saturating_sub(created);
+            if age < MAX_JOB_AGE_SECS {
                 let mut retry = job.clone();
                 retry.attempts = attempt;
                 retry.remote_mta = Some(failure.host);
@@ -431,8 +447,24 @@ fn deliver_with_retry(
                 retry.last_attempt_at = Some(now_secs());
                 retry.final_log_id = Some(retry.id.clone());
                 retry.will_retry_until = deliver_deadline(job);
-                let delay = if attempt < 2 { 1 } else { 3 };
-                delays.schedule(retry, Duration::from_secs(delay));
+                let notify = job.notify.as_deref().unwrap_or("");
+                let suppress_dsn = notify.split(',').any(|value| value == "NEVER")
+                    || (!notify.is_empty() && !notify.split(',').any(|value| value == "FAILURE"));
+                if attempt == DELAYED_DSN_ATTEMPT
+                    && dsn_enabled
+                    && !job.dsn
+                    && !job.from.is_empty()
+                    && !suppress_dsn
+                    && !crate::dsn::is_auto_submitted(&job.raw)
+                {
+                    send_dsn(
+                        dir,
+                        sender,
+                        &retry,
+                        crate::dsn::build_delayed_dsn(&retry, hostname),
+                    );
+                }
+                delays.schedule(retry, Duration::from_secs(retry_delay_secs(attempt)));
                 return;
             }
             let mut failed_job = job.clone();
@@ -611,6 +643,13 @@ fn fail_permanently(
     }
     if force_remove || reported {
         let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
+        sync_dir(dir);
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
     }
 }
 
@@ -621,8 +660,13 @@ fn write_job(dir: &Path, mut job: OutboundJob) -> Option<OutboundJob> {
     let path = dir.join(format!("{}.bin", job.id));
     let temp = dir.join(format!("{}.tmp", job.id));
     let bytes = bincode::serialize(&job).ok()?;
-    fs::write(&temp, bytes).ok()?;
+    {
+        let mut file = fs::File::create(&temp).ok()?;
+        file.write_all(&bytes).ok()?;
+        file.sync_all().ok()?;
+    }
     fs::rename(&temp, &path).ok()?;
+    sync_dir(dir);
     Some(job)
 }
 
@@ -690,8 +734,21 @@ fn deliver_host(
     raw: &[u8],
 ) -> Result<(), DeliverFailure> {
     let mut local_ip = String::new();
-    let stream = TcpStream::connect((host, 25u16))
+    let mut last_error = String::new();
+    let mut connected = None;
+    let addresses = (host, 25u16)
+        .to_socket_addrs()
         .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    let stream = connected.ok_or_else(|| DeliverFailure::new(host, &local_ip, last_error))?;
     local_ip = stream
         .local_addr()
         .map(|address| address.ip().to_string())
@@ -1008,10 +1065,7 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
 }
 
 fn resolve_mx(domain: &str) -> Result<Vec<String>, String> {
-    let resolver = Resolver::builder_tokio()
-        .map_err(|error| error.to_string())?
-        .build()
-        .map_err(|error| error.to_string())?;
+    let resolver = crate::runtime::resolver();
     let mut records = match crate::runtime::shared().block_on(resolver.mx_lookup(domain)) {
         Ok(lookup) => lookup
             .answers()
@@ -1076,6 +1130,16 @@ mod tests {
             last_local_ip: None,
             attempts: 0,
         }
+    }
+
+    #[test]
+    fn retry_backoff_grows_and_caps() {
+        assert_eq!(retry_delay_secs(1), 60);
+        assert_eq!(retry_delay_secs(2), 120);
+        assert_eq!(retry_delay_secs(3), 240);
+        assert_eq!(retry_delay_secs(8), 7680);
+        assert_eq!(retry_delay_secs(9), 4 * 3600);
+        assert_eq!(retry_delay_secs(100), 4 * 3600);
     }
 
     #[test]

@@ -216,7 +216,7 @@ impl SpamFilter for ExternalFilter {
             use std::io::Write;
             let _ = stdin.write_all(context.raw);
         }
-        let Ok(output) = child.wait_with_output() else {
+        let Some(output) = wait_with_timeout(child, std::time::Duration::from_secs(60)) else {
             return verdict;
         };
         let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
@@ -231,6 +231,44 @@ impl SpamFilter for ExternalFilter {
             }
         }
         verdict
+    }
+}
+
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut data = Vec::new();
+        if let Some(stream) = stdout.as_mut() {
+            let _ = stream.read_to_end(&mut data);
+        }
+        data
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = reader.join().unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr: Vec::new(),
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
     }
 }
 

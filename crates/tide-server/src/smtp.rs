@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::Arc;
 
+use futures::FutureExt;
 use monoio::net::{TcpListener, TcpStream};
 use rustls::{ClientConnection, StreamOwned};
 use tide_core::parse_message;
@@ -12,6 +13,8 @@ use uuid::Uuid;
 use crate::app::App;
 use crate::config::BurlSettings;
 use crate::net::{BufferedConn, Conn};
+
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub async fn serve_smtp(
     app: Arc<App>,
@@ -26,11 +29,20 @@ pub async fn serve_smtp(
                 let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
                 monoio::spawn(async move {
-                    if let Err(error) =
-                        handle_connection(app, stream, submission, implicit_tls, lmtp, peer.ip())
-                            .await
-                    {
-                        eprintln!("smtp {peer}: {error}");
+                    let result = std::panic::AssertUnwindSafe(handle_connection(
+                        app,
+                        stream,
+                        submission,
+                        implicit_tls,
+                        lmtp,
+                        peer.ip(),
+                    ))
+                    .catch_unwind()
+                    .await;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("smtp {peer}: {error}"),
+                        Err(_) => eprintln!("smtp {peer}: connection task panicked"),
                     }
                 });
             }
@@ -93,8 +105,15 @@ async fn handle_connection(
     conn.write_all(&greeting.to_wire()).await?;
 
     loop {
-        let Some(line) = conn.read_line(64 * 1024).await? else {
-            return Ok(());
+        let line = match monoio::time::timeout(IDLE_TIMEOUT, conn.read_line(64 * 1024)).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                let reply = tide_smtp::Reply::new(421, "4.4.2 Idle timeout, closing connection");
+                let _ = conn.write_all(&reply.to_wire()).await;
+                return Ok(());
+            }
         };
         if app.security.enabled
             && !session.in_data()
@@ -131,7 +150,18 @@ async fn handle_connection(
                 Action::AuthComplete {
                     username, secret, ..
                 } => {
-                    let reply = if !app.security.auth_guard.is_allowed(peer, &username) {
+                    let reply = if app.security.enabled
+                        && !app.security.rate_limiter.allow(
+                            &format!("smtp:auth:{peer}"),
+                            app.security.smtp_auth_pm,
+                            std::time::Duration::from_secs(60),
+                        )
+                    {
+                        if let Some(audit) = &app.security.audit {
+                            audit.record("smtp.auth.rate_limited", &format!("ip={peer}"));
+                        }
+                        tide_smtp::Reply::new(454, "4.7.0 Too many authentication attempts")
+                    } else if !app.security.auth_guard.is_allowed(peer, &username) {
                         if let Some(audit) = &app.security.audit {
                             audit.record(
                                 "smtp.auth.lockout",
@@ -193,19 +223,30 @@ async fn handle_connection(
                     }
                 }
                 Action::ReadBdat { size, last } => {
-                    let chunk = conn.read_exact(size, 64 * 1024 * 1024).await?;
+                    let chunk = monoio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        conn.read_exact(size, 64 * 1024 * 1024),
+                    )
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "BDAT read timed out")
+                    })??;
                     actions.extend(session.feed_bdat_chunk(&chunk, last));
                 }
                 Action::Deliver { envelope, data } => {
                     let helo = session.helo().unwrap_or("unknown").to_string();
+                    let max_hops = session.config().max_hops;
                     if lmtp {
-                        let replies =
-                            deliver_lmtp(&app, submission, peer, helo, envelope, data).await;
+                        let replies = deliver_lmtp(
+                            &app, submission, peer, helo, envelope, data, max_hops,
+                        )
+                        .await;
                         for reply in replies {
                             conn.write_all(&reply.to_wire()).await?;
                         }
                     } else {
-                        let reply = deliver(&app, submission, peer, helo, envelope, data).await;
+                        let reply =
+                            deliver(&app, submission, peer, helo, envelope, data, max_hops).await;
                         conn.write_all(&reply.to_wire()).await?;
                     }
                 }
@@ -642,20 +683,23 @@ fn fetch_burl(url: &str, limit: usize, burl: &BurlSettings) -> Result<Vec<u8>, (
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(|_| (451, "4.4.1 BURL host cannot be resolved".to_string()))?;
-    let mut resolved = false;
+    let mut pinned = None;
     for address in addresses {
-        resolved = true;
         if blocked_ip(address.ip()) {
             return Err((554, "5.7.1 BURL points to a private address".to_string()));
         }
+        if pinned.is_none() {
+            pinned = Some(address);
+        }
     }
-    if !resolved {
+    let Some(pinned) = pinned else {
         return Err((451, "4.4.1 BURL host cannot be resolved".to_string()));
-    }
+    };
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
+        .resolve(host, pinned)
         .build()
         .map_err(|error| (451, format!("4.4.1 BURL client: {error}")))?;
     let response = client
@@ -723,6 +767,7 @@ async fn deliver_lmtp(
     helo: String,
     envelope: tide_smtp::Envelope,
     data: Vec<u8>,
+    max_hops: usize,
 ) -> Vec<tide_smtp::Reply> {
     let mut replies = Vec::new();
     for recipient in &envelope.to {
@@ -734,7 +779,7 @@ async fn deliver_lmtp(
             .filter(|entry| &entry.address == recipient)
             .cloned()
             .collect();
-        replies.push(deliver(app, submission, peer, helo.clone(), one, data.clone()).await);
+        replies.push(deliver(app, submission, peer, helo.clone(), one, data.clone(), max_hops).await);
     }
     replies
 }
@@ -746,6 +791,7 @@ async fn deliver(
     helo: String,
     envelope: tide_smtp::Envelope,
     mut data: Vec<u8>,
+    max_hops: usize,
 ) -> tide_smtp::Reply {
     let mut spf_fail = false;
     let mut dkim_fail = false;
@@ -811,6 +857,9 @@ async fn deliver(
                                     &data,
                                 );
                                 for destination in &info.ruf {
+                                    if !crate::reporting::valid_report_address(destination) {
+                                        continue;
+                                    }
                                     let mut job = crate::outbound::OutboundQueue::job(
                                         "",
                                         destination.clone(),
@@ -826,8 +875,28 @@ async fn deliver(
                     augmented.extend_from_slice(&data);
                     data = augmented;
                 }
-                Ok(Err(error)) => eprintln!("email auth: {error}"),
-                Err(_) => eprintln!("email auth: verification task cancelled"),
+                Ok(Err(error)) => {
+                    eprintln!("email auth: {error}");
+                    if app.config.email_auth.reject_spf_fail
+                        || app.config.email_auth.reject_dmarc_fail
+                    {
+                        return tide_smtp::Reply::new(
+                            451,
+                            "4.7.1 Authentication temporarily unavailable",
+                        );
+                    }
+                }
+                Err(_) => {
+                    eprintln!("email auth: verification task cancelled");
+                    if app.config.email_auth.reject_spf_fail
+                        || app.config.email_auth.reject_dmarc_fail
+                    {
+                        return tide_smtp::Reply::new(
+                            451,
+                            "4.7.1 Authentication temporarily unavailable",
+                        );
+                    }
+                }
             }
         }
     }
@@ -891,7 +960,7 @@ async fn deliver(
             }
         }
     }
-    if received_hops(&data) >= 50 {
+    if received_hops(&data) >= max_hops {
         return tide_smtp::Reply::new(554, "5.4.6 Too many hops");
     }
     let mut local = Vec::new();
