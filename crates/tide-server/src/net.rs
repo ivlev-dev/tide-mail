@@ -91,13 +91,22 @@ impl BufferedConn {
             return;
         }
         if self.start >= self.buffer.len() {
-            self.buffer.clear();
+            self.reset_buffer();
         } else if self.start >= 64 * 1024 {
             self.buffer.drain(..self.start);
-        } else {
-            return;
+            self.start = 0;
+            if self.buffer.capacity() > 1024 * 1024 && self.buffer.len() < 64 * 1024 {
+                self.buffer.shrink_to(64 * 1024);
+            }
         }
+    }
+
+    fn reset_buffer(&mut self) {
+        self.buffer.clear();
         self.start = 0;
+        if self.buffer.capacity() > 64 * 1024 {
+            self.buffer.shrink_to(64 * 1024);
+        }
     }
 
     pub async fn fill(&mut self) -> io::Result<usize> {
@@ -133,8 +142,7 @@ impl BufferedConn {
                 }
                 self.start = end + 1;
                 if self.start >= self.buffer.len() {
-                    self.buffer.clear();
-                    self.start = 0;
+                    self.reset_buffer();
                 }
                 return Ok(Some(line));
             }
@@ -146,8 +154,7 @@ impl BufferedConn {
                     return Ok(None);
                 }
                 let line = self.buffer[self.start..].to_vec();
-                self.buffer.clear();
-                self.start = 0;
+                self.reset_buffer();
                 return Ok(Some(line));
             }
             self.fill().await?;
@@ -171,8 +178,7 @@ impl BufferedConn {
         let data = self.buffer[self.start..end].to_vec();
         self.start = end;
         if self.start >= self.buffer.len() {
-            self.buffer.clear();
-            self.start = 0;
+            self.reset_buffer();
         }
         Ok(data)
     }
@@ -184,8 +190,7 @@ impl BufferedConn {
                 let headers = self.buffer[self.start..end].to_vec();
                 self.start = end;
                 if self.start >= self.buffer.len() {
-                    self.buffer.clear();
-                    self.start = 0;
+                    self.reset_buffer();
                 }
                 return Ok(headers);
             }
@@ -293,5 +298,20 @@ mod tests {
             futures::executor::block_on(conn.read_exact(4, 1024)).unwrap(),
             b"body"
         );
+    }
+
+    #[test]
+    fn releases_large_connection_buffers() {
+        let mut conn = BufferedConn::new(Conn::Empty);
+        conn.buffer.reserve(1024 * 1024);
+        conn.buffer.extend_from_slice(b"x\r\n");
+        conn.eof = true;
+        assert_eq!(
+            futures::executor::block_on(conn.read_line(1024))
+                .unwrap()
+                .unwrap(),
+            b"x"
+        );
+        assert!(conn.buffer.capacity() <= 128 * 1024);
     }
 }
