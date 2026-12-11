@@ -244,6 +244,83 @@ impl Doc {
     }
 }
 
+fn add_counters(accounts: &mut ahash::AHashMap<String, AccountCounters>, doc: &Doc) {
+    let unread = doc.flags & tide_core::flags::SEEN == 0;
+    let entry = accounts.entry(doc.account_id.clone()).or_default();
+    entry.total += 1;
+    if unread {
+        entry.unread += 1;
+    }
+    let mailbox = entry.mailboxes.entry(doc.mailbox.clone()).or_default();
+    mailbox.0 += 1;
+    if unread {
+        mailbox.1 += 1;
+    }
+}
+
+fn remove_counters(accounts: &mut ahash::AHashMap<String, AccountCounters>, doc: &Doc) {
+    let unread = doc.flags & tide_core::flags::SEEN == 0;
+    let Some(entry) = accounts.get_mut(&doc.account_id) else {
+        return;
+    };
+    entry.total = entry.total.saturating_sub(1);
+    if unread {
+        entry.unread = entry.unread.saturating_sub(1);
+    }
+    if let Some(mailbox) = entry.mailboxes.get_mut(&doc.mailbox) {
+        mailbox.0 = mailbox.0.saturating_sub(1);
+        if unread {
+            mailbox.1 = mailbox.1.saturating_sub(1);
+        }
+        if mailbox.0 == 0 {
+            entry.mailboxes.remove(&doc.mailbox);
+        }
+    }
+}
+
+fn move_counters(
+    accounts: &mut ahash::AHashMap<String, AccountCounters>,
+    account: &str,
+    old_mailbox: &str,
+    new_mailbox: &str,
+    unread: bool,
+) {
+    let Some(entry) = accounts.get_mut(account) else {
+        return;
+    };
+    if let Some(old) = entry.mailboxes.get_mut(old_mailbox) {
+        old.0 = old.0.saturating_sub(1);
+        if unread {
+            old.1 = old.1.saturating_sub(1);
+        }
+        if old.0 == 0 {
+            entry.mailboxes.remove(old_mailbox);
+        }
+    }
+    let new = entry.mailboxes.entry(new_mailbox.to_string()).or_default();
+    new.0 += 1;
+    if unread {
+        new.1 += 1;
+    }
+}
+
+fn adjust_unread(accounts: &mut ahash::AHashMap<String, AccountCounters>, doc: &Doc, unread: bool) {
+    let Some(entry) = accounts.get_mut(&doc.account_id) else {
+        return;
+    };
+    if unread {
+        entry.unread = entry.unread.saturating_sub(1);
+        if let Some(mailbox) = entry.mailboxes.get_mut(&doc.mailbox) {
+            mailbox.1 = mailbox.1.saturating_sub(1);
+        }
+    } else {
+        entry.unread += 1;
+        if let Some(mailbox) = entry.mailboxes.get_mut(&doc.mailbox) {
+            mailbox.1 += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Posting {
     doc: u32,
@@ -301,6 +378,13 @@ struct Slot {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountCounters {
+    pub total: u64,
+    pub unread: u64,
+    pub mailboxes: HashMap<String, (u64, u64)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchIndex {
     slots: Vec<Slot>,
     by_id: ahash::AHashMap<String, u32>,
@@ -312,6 +396,8 @@ pub struct SearchIndex {
     cc_terms: Postings,
     #[serde(default)]
     embeddings: ahash::AHashMap<String, Vec<f32>>,
+    #[serde(default)]
+    accounts: ahash::AHashMap<String, AccountCounters>,
     total_length: u64,
     active_docs: u64,
 }
@@ -329,6 +415,10 @@ impl SearchIndex {
         self.by_id.is_empty()
     }
 
+    pub fn account_counters(&self, account_id: &str) -> Option<&AccountCounters> {
+        self.accounts.get(account_id)
+    }
+
     pub fn insert(&mut self, message: &Message) {
         self.insert_doc(Doc::from(message), &message.body_text);
     }
@@ -337,6 +427,7 @@ impl SearchIndex {
         if let Some(previous) = self.by_id.remove(&doc.id) {
             if let Some(slot) = self.slots.get_mut(previous as usize) {
                 if !slot.deleted {
+                    remove_counters(&mut self.accounts, &slot.doc);
                     slot.deleted = true;
                     self.active_docs = self.active_docs.saturating_sub(1);
                     self.total_length = self.total_length.saturating_sub(u64::from(slot.length));
@@ -367,6 +458,7 @@ impl SearchIndex {
         add_terms(&mut self.from_terms, doc_id, from_terms);
         add_terms(&mut self.to_terms, doc_id, to_terms);
         add_terms(&mut self.cc_terms, doc_id, cc_terms);
+        add_counters(&mut self.accounts, &doc);
         let doc_id_value = doc.id.clone();
         self.slots.push(Slot {
             doc,
@@ -384,6 +476,7 @@ impl SearchIndex {
         if let Some(doc_id) = self.by_id.remove(id) {
             if let Some(slot) = self.slots.get_mut(doc_id as usize) {
                 if !slot.deleted {
+                    remove_counters(&mut self.accounts, &slot.doc);
                     slot.deleted = true;
                     self.active_docs = self.active_docs.saturating_sub(1);
                     self.total_length = self.total_length.saturating_sub(u64::from(slot.length));
@@ -433,6 +526,11 @@ impl SearchIndex {
     pub fn update_flags(&mut self, id: &str, flags: u64) {
         if let Some(doc_id) = self.by_id.get(id) {
             if let Some(slot) = self.slots.get_mut(*doc_id as usize) {
+                let was_unread = slot.doc.flags & tide_core::flags::SEEN == 0;
+                let is_unread = flags & tide_core::flags::SEEN == 0;
+                if was_unread != is_unread {
+                    adjust_unread(&mut self.accounts, &slot.doc, was_unread);
+                }
                 slot.doc.flags = flags;
             }
         }
@@ -451,6 +549,12 @@ impl SearchIndex {
     pub fn move_message(&mut self, id: &str, account_id: &str, mailbox: &str) {
         if let Some(doc_id) = self.by_id.get(id) {
             if let Some(slot) = self.slots.get_mut(*doc_id as usize) {
+                let old_mailbox = slot.doc.mailbox.clone();
+                let account = slot.doc.account_id.clone();
+                if old_mailbox != mailbox {
+                    let unread = slot.doc.flags & tide_core::flags::SEEN == 0;
+                    move_counters(&mut self.accounts, &account, &old_mailbox, mailbox, unread);
+                }
                 slot.doc.account_id = account_id.to_string();
                 slot.doc.mailbox = mailbox.to_string();
             }
@@ -1364,6 +1468,14 @@ impl ShardedIndex {
     pub fn get_meta(&self, id: &str) -> Option<DocMeta> {
         let shard = self.find_shard(id)?;
         self.shards[shard].read().get(id).map(Doc::meta)
+    }
+
+    pub fn account_counters(&self, account_id: &str) -> Option<AccountCounters> {
+        let shard = self.shard_for(account_id);
+        self.shards[shard]
+            .read()
+            .account_counters(account_id)
+            .cloned()
     }
 
     pub fn len(&self) -> usize {

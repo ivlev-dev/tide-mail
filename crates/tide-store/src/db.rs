@@ -165,7 +165,7 @@ struct Snapshot {
     lanes: Vec<LanePosition>,
 }
 
-const SNAPSHOT_VERSION: u32 = 9;
+const SNAPSHOT_VERSION: u32 = 10;
 const SNAPSHOT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -339,7 +339,6 @@ struct DbInner {
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
     acls: Arc<RwLock<HashMap<String, u64>>>,
     blobs: Arc<BlobStore>,
-    stats_cache: Arc<RwLock<HashMap<String, (u64, AccountStats)>>>,
     apply: ApplyHandle,
     options: StoreOptions,
 }
@@ -610,7 +609,6 @@ impl Db {
             blob_refs,
             acls,
             blobs,
-            stats_cache: Arc::new(RwLock::new(HashMap::new())),
             apply,
             options,
         };
@@ -1440,42 +1438,27 @@ impl Db {
     }
 
     pub fn account_stats(&self, account_id: &str) -> AccountStats {
-        let inner = self.state();
-        let index = &*inner.index;
-        let version = index.version();
-        if let Some((cached_version, stats)) = inner.stats_cache.read().get(account_id) {
-            if *cached_version == version {
-                return stats.clone();
-            }
-        }
-        let mut total = 0u64;
-        let mut unread = 0u64;
-        let mut mailboxes: HashMap<String, MailboxStats> = HashMap::new();
-        index.for_each_doc_for_account(account_id, |doc| {
-            total += 1;
-            let is_unread = doc.flags & tide_core::flags::SEEN == 0;
-            if is_unread {
-                unread += 1;
-            }
-            let mailbox = match mailboxes.get_mut(doc.mailbox.as_str()) {
-                Some(mailbox) => mailbox,
-                None => mailboxes.entry(doc.mailbox.clone()).or_default(),
-            };
-            mailbox.total += 1;
-            if is_unread {
-                mailbox.unread += 1;
-            }
-        });
-        let stats = AccountStats {
-            total,
-            unread,
-            mailboxes,
+        let Some(counters) = self.state().index.account_counters(account_id) else {
+            return AccountStats::default();
         };
-        inner
-            .stats_cache
-            .write()
-            .insert(account_id.to_string(), (version, stats.clone()));
-        stats
+        let mailboxes = counters
+            .mailboxes
+            .iter()
+            .map(|(name, (total, unread))| {
+                (
+                    name.clone(),
+                    MailboxStats {
+                        total: *total,
+                        unread: *unread,
+                    },
+                )
+            })
+            .collect();
+        AccountStats {
+            total: counters.total,
+            unread: counters.unread,
+            mailboxes,
+        }
     }
 
     pub fn sync_cursor(&self, account_id: &str) -> SyncCursor {
@@ -2643,6 +2626,33 @@ mod tests {
         futures::executor::block_on(db.compact()).unwrap();
         let hits = db.search(&SearchQuery::new().account("alice").similarity(&[1.0, 0.0]));
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn account_stats_update_incrementally() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "One", "body"))
+            .unwrap();
+        db.append_message_blocking(message("2", "alice", "Two", "body"))
+            .unwrap();
+        let stats = db.account_stats("alice");
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.unread, 2);
+        assert_eq!(stats.mailboxes["INBOX"].total, 2);
+        futures::executor::block_on(db.update_flags("1", flags::SEEN)).unwrap();
+        let stats = db.account_stats("alice");
+        assert_eq!(stats.unread, 1);
+        futures::executor::block_on(db.create_folder("alice", "Projects")).unwrap();
+        futures::executor::block_on(db.move_message("1", "alice", "Projects")).unwrap();
+        let stats = db.account_stats("alice");
+        assert_eq!(stats.mailboxes["Projects"].total, 1);
+        assert_eq!(stats.mailboxes["INBOX"].total, 1);
+        futures::executor::block_on(db.delete_message("2")).unwrap();
+        let stats = db.account_stats("alice");
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.unread, 0);
     }
 
     #[test]

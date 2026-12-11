@@ -101,6 +101,14 @@ fn main() {
         started.elapsed(),
         rss()
     );
+    let started = Instant::now();
+    let stats = db.account_stats("alice@example.com");
+    println!(
+        "stats elapsed={:?} total={} rss={:?}",
+        started.elapsed(),
+        stats.total,
+        rss()
+    );
     drop(db);
     println!("after drop rss={:?}", rss());
 }
