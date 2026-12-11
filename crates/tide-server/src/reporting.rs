@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{OpenOptions, create_dir_all, read_to_string};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -28,6 +29,31 @@ struct DmarcEvent {
     pct: u8,
     #[serde(default)]
     sampled_out: bool,
+    #[serde(default)]
+    envelope_from: Option<String>,
+    #[serde(default)]
+    dkim_domain: Option<String>,
+    #[serde(default)]
+    spf_domain: Option<String>,
+    #[serde(default)]
+    sp: Option<String>,
+    #[serde(default)]
+    np: Option<String>,
+    #[serde(default)]
+    t: Option<String>,
+    #[serde(default)]
+    fo: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DmarcPolicyDetails {
+    pub envelope_from: Option<String>,
+    pub dkim_domain: Option<String>,
+    pub spf_domain: Option<String>,
+    pub sp: Option<String>,
+    pub np: Option<String>,
+    pub t: Option<String>,
+    pub fo: Option<String>,
 }
 
 fn default_pct() -> u8 {
@@ -47,6 +73,8 @@ struct TlsEvent {
     failure_reason_code: Option<String>,
     #[serde(default)]
     success: bool,
+    #[serde(default)]
+    policy_string: Vec<String>,
 }
 
 pub struct Reports {
@@ -89,6 +117,40 @@ impl Reports {
         pct: u8,
         sampled_out: bool,
     ) {
+        self.record_dmarc_details(
+            domain,
+            rua,
+            source_ip,
+            disposition,
+            dkim,
+            spf,
+            header_from,
+            policy,
+            adkim,
+            aspf,
+            pct,
+            sampled_out,
+            &DmarcPolicyDetails::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dmarc_details(
+        &self,
+        domain: &str,
+        rua: &[String],
+        source_ip: &str,
+        disposition: &str,
+        dkim: &str,
+        spf: &str,
+        header_from: &str,
+        policy: &str,
+        adkim: &str,
+        aspf: &str,
+        pct: u8,
+        sampled_out: bool,
+        details: &DmarcPolicyDetails,
+    ) {
         if !self.dmarc_enabled || rua.is_empty() {
             return;
         }
@@ -106,8 +168,15 @@ impl Reports {
             aspf: aspf.to_string(),
             pct,
             sampled_out,
+            envelope_from: details.envelope_from.clone(),
+            dkim_domain: details.dkim_domain.clone(),
+            spf_domain: details.spf_domain.clone(),
+            sp: details.sp.clone(),
+            np: details.np.clone(),
+            t: details.t.clone(),
+            fo: details.fo.clone(),
         };
-        let _ = append_json(&self.dir.join("dmarc.jsonl"), &event);
+        self.append_event("dmarc.jsonl", &event);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -134,8 +203,9 @@ impl Reports {
             receiving_mta: receiving_mta.to_string(),
             failure_reason_code: failure_reason_code.map(str::to_string),
             success: false,
+            policy_string: Vec::new(),
         };
-        let _ = append_json(&self.dir.join("tlsrpt.jsonl"), &event);
+        self.append_event("tlsrpt.jsonl", &event);
     }
 
     pub fn record_tls_success(
@@ -159,8 +229,15 @@ impl Reports {
             receiving_mta: receiving_mta.to_string(),
             failure_reason_code: None,
             success: true,
+            policy_string: Vec::new(),
         };
-        let _ = append_json(&self.dir.join("tlsrpt.jsonl"), &event);
+        self.append_event("tlsrpt.jsonl", &event);
+    }
+
+    fn append_event<T: Serialize>(&self, name: &str, event: &T) {
+        if let Err(error) = append_json(&self.dir.join(name), event) {
+            eprintln!("reports: failed to append {name}: {error}");
+        }
     }
 
     pub fn flush(&self, outbound: &OutboundQueue) -> usize {
@@ -188,37 +265,65 @@ impl Reports {
     }
 
     fn flush_dmarc(&self, outbound: &OutboundQueue) -> usize {
+        self.drain_dmarc(|recipient, report_id, raw| {
+            let mut job = OutboundQueue::job("", recipient, raw);
+            job.message_id = report_id.to_string();
+            outbound.enqueue(job)
+        })
+    }
+
+    fn flush_tls(&self, outbound: &OutboundQueue) -> usize {
+        self.drain_tls(|recipient, report_id, raw| {
+            let mut job = OutboundQueue::job("", recipient, raw);
+            job.message_id = report_id.to_string();
+            outbound.enqueue(job)
+        })
+    }
+
+    fn drain_dmarc(&self, mut enqueue: impl FnMut(&str, &str, Vec<u8>) -> bool) -> usize {
         let path = self.dir.join("dmarc.jsonl");
         let processing = self.dir.join("dmarc.processing");
+        self.recover(&path, &processing, "dmarc");
+        if processing.exists() {
+            eprintln!("reports: dmarc processing file is still present, skipping flush");
+            return 0;
+        }
         if std::fs::rename(&path, &processing).is_err() {
             return 0;
         }
-        let Ok(raw) = read_to_string(&processing) else {
-            let _ = std::fs::remove_file(&processing);
-            return 0;
+        let raw = match read_to_string(&processing) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("reports: failed to read dmarc queue: {error}");
+                return 0;
+            }
         };
-        let events: Vec<DmarcEvent> = raw
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        if events.is_empty() {
-            let _ = std::fs::remove_file(&processing);
+        let (entries, bad) = parse_events::<DmarcEvent>(&raw, "dmarc");
+        self.store_bad(&path, "dmarc.bad", &bad);
+        if entries.is_empty() {
+            self.finish(&processing, &path, &[]);
             return 0;
         }
-        let mut groups: BTreeMap<(String, String), Vec<DmarcEvent>> = BTreeMap::new();
-        for event in events {
+        let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        let mut addressed = vec![false; entries.len()];
+        for (index, (_, event)) in entries.iter().enumerate() {
             for address in &event.rua {
-                if !valid_report_address(address) {
-                    continue;
+                if valid_report_address(address) {
+                    addressed[index] = true;
+                    groups
+                        .entry((event.domain.clone(), address.clone()))
+                        .or_default()
+                        .push(index);
                 }
-                groups
-                    .entry((event.domain.clone(), address.clone()))
-                    .or_default()
-                    .push(event.clone());
             }
         }
+        let mut delivered = vec![false; entries.len()];
         let mut sent = 0;
-        for ((domain, recipient), records) in groups {
+        for ((domain, recipient), indices) in groups {
+            let records = indices
+                .iter()
+                .map(|index| entries[*index].1.clone())
+                .collect::<Vec<_>>();
             let xml = build_dmarc_xml(&self.hostname, &domain, &records);
             let report_id = format!("{}-{}", domain, crate::auth::now_millis());
             let raw = build_report_message(
@@ -229,48 +334,69 @@ impl Reports {
                 "application/xml",
                 &xml,
             );
-            let mut job = OutboundQueue::job("", &recipient, raw);
-            job.message_id = report_id;
-            if outbound.enqueue(job) {
+            if enqueue(&recipient, &report_id, raw) {
                 sent += 1;
+                for index in &indices {
+                    delivered[*index] = true;
+                }
+            } else {
+                eprintln!("reports: failed to enqueue dmarc report for {domain} to {recipient}");
             }
         }
-        let _ = std::fs::remove_file(processing);
+        let leftover = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| addressed[*index] && !delivered[*index])
+            .map(|(_, (line, _))| line.as_str())
+            .collect::<Vec<_>>();
+        self.finish(&processing, &path, &leftover);
         sent
     }
 
-    fn flush_tls(&self, outbound: &OutboundQueue) -> usize {
+    fn drain_tls(&self, mut enqueue: impl FnMut(&str, &str, Vec<u8>) -> bool) -> usize {
         let path = self.dir.join("tlsrpt.jsonl");
         let processing = self.dir.join("tlsrpt.processing");
+        self.recover(&path, &processing, "tlsrpt");
+        if processing.exists() {
+            eprintln!("reports: tlsrpt processing file is still present, skipping flush");
+            return 0;
+        }
         if std::fs::rename(&path, &processing).is_err() {
             return 0;
         }
-        let Ok(raw) = read_to_string(&processing) else {
-            let _ = std::fs::remove_file(&processing);
-            return 0;
+        let raw = match read_to_string(&processing) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("reports: failed to read tlsrpt queue: {error}");
+                return 0;
+            }
         };
-        let events: Vec<TlsEvent> = raw
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-        if events.is_empty() {
-            let _ = std::fs::remove_file(&processing);
+        let (entries, bad) = parse_events::<TlsEvent>(&raw, "tlsrpt");
+        self.store_bad(&path, "tlsrpt.bad", &bad);
+        if entries.is_empty() {
+            self.finish(&processing, &path, &[]);
             return 0;
         }
-        let mut groups: BTreeMap<(String, String), Vec<TlsEvent>> = BTreeMap::new();
-        for event in events {
+        let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        let mut addressed = vec![false; entries.len()];
+        for (index, (_, event)) in entries.iter().enumerate() {
             for address in &event.rua {
-                if !valid_report_address(address) {
-                    continue;
+                if valid_report_address(address) {
+                    addressed[index] = true;
+                    groups
+                        .entry((event.domain.clone(), address.clone()))
+                        .or_default()
+                        .push(index);
                 }
-                groups
-                    .entry((event.domain.clone(), address.clone()))
-                    .or_default()
-                    .push(event.clone());
             }
         }
+        let mut delivered = vec![false; entries.len()];
         let mut sent = 0;
-        for ((domain, recipient), records) in groups {
+        for ((domain, recipient), indices) in groups {
+            let records = indices
+                .iter()
+                .map(|index| entries[*index].1.clone())
+                .collect::<Vec<_>>();
             let body = build_tlsrpt_json(&self.hostname, &domain, &records);
             let report_id = format!("{}-{}", domain, crate::auth::now_millis());
             let raw = build_report_message(
@@ -281,14 +407,84 @@ impl Reports {
                 "application/tlsrpt+json",
                 &body,
             );
-            let mut job = OutboundQueue::job("", &recipient, raw);
-            job.message_id = report_id;
-            if outbound.enqueue(job) {
+            if enqueue(&recipient, &report_id, raw) {
                 sent += 1;
+                for index in &indices {
+                    delivered[*index] = true;
+                }
+            } else {
+                eprintln!("reports: failed to enqueue tlsrpt report for {domain} to {recipient}");
             }
         }
-        let _ = std::fs::remove_file(processing);
+        let leftover = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| addressed[*index] && !delivered[*index])
+            .map(|(_, (line, _))| line.as_str())
+            .collect::<Vec<_>>();
+        self.finish(&processing, &path, &leftover);
         sent
+    }
+
+    fn recover(&self, path: &Path, processing: &Path, label: &str) {
+        if !processing.exists() {
+            return;
+        }
+        let raw = match read_to_string(processing) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("reports: failed to read {label} processing file: {error}");
+                return;
+            }
+        };
+        if raw.trim().is_empty() {
+            if let Err(error) = std::fs::remove_file(processing) {
+                eprintln!("reports: failed to remove empty {label} processing file: {error}");
+            }
+            return;
+        }
+        let mut data = raw;
+        if !data.ends_with('\n') {
+            data.push('\n');
+        }
+        match append_bytes(path, data.as_bytes()) {
+            Ok(()) => {
+                if let Err(error) = std::fs::remove_file(processing) {
+                    eprintln!("reports: failed to remove {label} processing file: {error}");
+                }
+            }
+            Err(error) => {
+                eprintln!("reports: failed to recover {label} processing file: {error}");
+            }
+        }
+    }
+
+    fn store_bad(&self, queue: &Path, name: &str, lines: &[String]) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut data = lines.join("\n");
+        data.push('\n');
+        if let Err(error) = append_bytes(&self.dir.join(name), data.as_bytes()) {
+            eprintln!("reports: failed to write {name}: {error}");
+            if let Err(error) = append_bytes(queue, data.as_bytes()) {
+                eprintln!("reports: failed to keep malformed lines: {error}");
+            }
+        }
+    }
+
+    fn finish(&self, processing: &Path, path: &Path, leftover: &[&str]) {
+        if !leftover.is_empty() {
+            let mut data = leftover.join("\n");
+            data.push('\n');
+            if let Err(error) = append_bytes(path, data.as_bytes()) {
+                eprintln!("reports: failed to requeue unsent reports: {error}");
+                return;
+            }
+        }
+        if let Err(error) = std::fs::remove_file(processing) {
+            eprintln!("reports: failed to remove processing file: {error}");
+        }
     }
 }
 
@@ -366,11 +562,35 @@ pub fn dmarc_failure_message(
     out
 }
 
+fn parse_events<T: DeserializeOwned>(raw: &str, label: &str) -> (Vec<(String, T)>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut bad = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<T>(line) {
+            Ok(value) => entries.push((line.to_string(), value)),
+            Err(error) => {
+                eprintln!("reports: malformed {label} event: {error}");
+                bad.push(line.to_string());
+            }
+        }
+    }
+    (entries, bad)
+}
+
 fn append_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let line = serde_json::to_string(value).map_err(std::io::Error::other)?;
-    file.write_all(line.as_bytes())?;
-    file.write_all(b"\n")
+    let mut data = line.into_bytes();
+    data.push(b'\n');
+    append_bytes(path, &data)
+}
+
+fn append_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(data)?;
+    file.flush()
 }
 
 fn build_report_message(
@@ -401,10 +621,35 @@ fn build_report_message(
     out
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DmarcRowKey {
+    source_ip: String,
+    header_from: String,
+    envelope_from: Option<String>,
+    disposition: String,
+    dkim: String,
+    spf: String,
+    sampled_out: bool,
+}
+
 fn build_dmarc_xml(hostname: &str, domain: &str, records: &[DmarcEvent]) -> Vec<u8> {
     let begin = records.iter().map(|record| record.ts).min().unwrap_or(0);
     let end = records.iter().map(|record| record.ts).max().unwrap_or(0);
     let first = records.first();
+    let policy = first.map(|record| record.policy.as_str()).unwrap_or("none");
+    let sp = records
+        .iter()
+        .find_map(|record| record.sp.as_deref())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(policy);
+    let np = records
+        .iter()
+        .find_map(|record| record.np.as_deref())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(policy);
+    let adkim = first.map(|record| record.adkim.as_str()).unwrap_or("r");
+    let aspf = first.map(|record| record.aspf.as_str()).unwrap_or("r");
+    let pct = first.map(|record| record.pct).unwrap_or(100);
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feedback>\n  <report_metadata>\n");
     xml.push_str("    <org_name>Tide Mail</org_name>\n");
@@ -424,66 +669,176 @@ fn build_dmarc_xml(hostname: &str, domain: &str, records: &[DmarcEvent]) -> Vec<
     xml.push_str(&format!("    <domain>{}</domain>\n", escape(domain)));
     xml.push_str(&format!(
         "    <adkim>{}</adkim>\n    <aspf>{}</aspf>\n",
-        first.map(|record| record.adkim.as_str()).unwrap_or("r"),
-        first.map(|record| record.aspf.as_str()).unwrap_or("r")
+        escape(adkim),
+        escape(aspf)
     ));
     xml.push_str(&format!(
-        "    <p>{}</p>\n    <sp>{}</sp>\n    <pct>{}</pct>\n",
-        first.map(|record| record.policy.as_str()).unwrap_or("none"),
-        first.map(|record| record.policy.as_str()).unwrap_or("none"),
-        first.map(|record| record.pct).unwrap_or(100)
+        "    <p>{}</p>\n    <sp>{}</sp>\n    <np>{}</np>\n    <pct>{pct}</pct>\n",
+        escape(policy),
+        escape(sp),
+        escape(np)
     ));
+    if let Some(fo) = records
+        .iter()
+        .find_map(|record| record.fo.as_deref())
+        .filter(|value| !value.is_empty())
+    {
+        xml.push_str(&format!("    <fo>{}</fo>\n", escape(fo)));
+    }
+    if let Some(t) = records
+        .iter()
+        .find_map(|record| record.t.as_deref())
+        .filter(|value| !value.is_empty())
+    {
+        xml.push_str(&format!("    <t>{}</t>\n", escape(t)));
+    }
     xml.push_str("  </policy_published>\n");
+    let mut rows: BTreeMap<DmarcRowKey, Vec<&DmarcEvent>> = BTreeMap::new();
     for record in records {
+        let key = DmarcRowKey {
+            source_ip: record.source_ip.clone(),
+            header_from: record.header_from.clone(),
+            envelope_from: record.envelope_from.clone(),
+            disposition: record.disposition.clone(),
+            dkim: record.dkim.clone(),
+            spf: record.spf.clone(),
+            sampled_out: record.sampled_out,
+        };
+        rows.entry(key).or_default().push(record);
+    }
+    for (key, events) in rows {
         xml.push_str("  <record>\n    <row>\n");
         xml.push_str(&format!(
-            "      <source_ip>{}</source_ip>\n      <count>1</count>\n",
-            escape(&record.source_ip)
+            "      <source_ip>{}</source_ip>\n      <count>{}</count>\n",
+            escape(&key.source_ip),
+            events.len()
         ));
         xml.push_str("      <policy_evaluated>\n");
         xml.push_str(&format!(
             "        <disposition>{}</disposition>\n        <dkim>{}</dkim>\n        <spf>{}</spf>\n",
-            escape(&record.disposition),
-            escape(&record.dkim),
-            escape(&record.spf)
+            escape(&key.disposition),
+            escape(&key.dkim),
+            escape(&key.spf)
         ));
         xml.push_str("      </policy_evaluated>\n");
-        if record.sampled_out {
+        if key.sampled_out {
             xml.push_str("      <reason><type>sampled_out</type></reason>\n");
         }
         xml.push_str("    </row>\n    <identifiers>\n");
         xml.push_str(&format!(
-            "      <header_from>{}</header_from>\n    </identifiers>\n",
-            escape(&record.header_from)
+            "      <header_from>{}</header_from>\n",
+            escape(&key.header_from)
         ));
+        if let Some(envelope_from) = key
+            .envelope_from
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            xml.push_str(&format!(
+                "      <envelope_from>{}</envelope_from>\n",
+                escape(envelope_from)
+            ));
+        }
+        xml.push_str("    </identifiers>\n");
+        let mut dkim_results: BTreeMap<String, String> = BTreeMap::new();
+        let mut spf_results: BTreeMap<String, String> = BTreeMap::new();
+        for record in &events {
+            let dkim_domain = record
+                .dkim_domain
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&record.header_from);
+            let spf_domain = record
+                .spf_domain
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&record.header_from);
+            merge_auth_result(&mut dkim_results, dkim_domain, &record.dkim);
+            merge_auth_result(&mut spf_results, spf_domain, &record.spf);
+        }
         xml.push_str("    <auth_results>\n");
-        xml.push_str(&format!(
-            "      <dkim><domain>{}</domain><result>{}</result></dkim>\n",
-            escape(&record.header_from),
-            escape(&record.dkim)
-        ));
-        xml.push_str(&format!(
-            "      <spf><domain>{}</domain><result>{}</result></spf>\n",
-            escape(&record.header_from),
-            escape(&record.spf)
-        ));
+        for (auth_domain, result) in &dkim_results {
+            xml.push_str(&format!(
+                "      <dkim><domain>{}</domain><result>{}</result></dkim>\n",
+                escape(auth_domain),
+                escape(result)
+            ));
+        }
+        for (auth_domain, result) in &spf_results {
+            xml.push_str(&format!(
+                "      <spf><domain>{}</domain><result>{}</result></spf>\n",
+                escape(auth_domain),
+                escape(result)
+            ));
+        }
         xml.push_str("    </auth_results>\n  </record>\n");
     }
     xml.push_str("</feedback>\n");
     xml.into_bytes()
 }
 
+fn merge_auth_result(results: &mut BTreeMap<String, String>, domain: &str, result: &str) {
+    let normalized = if result.is_empty() { "none" } else { result };
+    match results.get(domain) {
+        Some(existing) => {
+            if auth_severity(normalized) > auth_severity(existing) {
+                results.insert(domain.to_string(), normalized.to_string());
+            }
+        }
+        None => {
+            results.insert(domain.to_string(), normalized.to_string());
+        }
+    }
+}
+
+fn auth_severity(result: &str) -> u8 {
+    match result {
+        "pass" => 0,
+        "none" | "" => 1,
+        _ => 2,
+    }
+}
+
 fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<u8> {
     let begin = records.iter().map(|record| record.ts).min().unwrap_or(0);
     let end = records.iter().map(|record| record.ts).max().unwrap_or(0);
-    let policy_type = records
-        .first()
-        .map(|record| record.policy_type.as_str())
-        .unwrap_or("smtp-tls");
+    let mut policy_types = BTreeSet::new();
+    for record in records {
+        if !record.policy_type.is_empty() {
+            policy_types.insert(record.policy_type.as_str());
+        }
+    }
+    let policy_type = match policy_types.len() {
+        0 => "smtp-tls",
+        1 => policy_types.iter().next().copied().unwrap_or("smtp-tls"),
+        _ => "mixed",
+    };
+    let mut policy_strings: BTreeSet<Vec<&str>> = BTreeSet::new();
+    for record in records {
+        let lines = record
+            .policy_string
+            .iter()
+            .map(String::as_str)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        if !lines.is_empty() {
+            policy_strings.insert(lines);
+        }
+    }
+    let policy_string = if policy_strings.len() == 1 {
+        policy_strings.iter().next().map(|lines| {
+            lines
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect::<Vec<_>>()
+        })
+    } else {
+        None
+    };
     let successes = records.iter().filter(|record| record.success).count();
     let mut failure_counts: BTreeMap<(String, String, String, Option<String>), u32> =
         BTreeMap::new();
-    let mut mx_hosts = Vec::new();
+    let mut mx_hosts: Vec<String> = Vec::new();
     for record in records {
         if !record.success {
             let key = (
@@ -493,9 +848,20 @@ fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<
                 record.failure_reason_code.clone(),
             );
             *failure_counts.entry(key).or_default() += 1;
+            continue;
         }
-        if !record.receiving_mta.is_empty() && !mx_hosts.contains(&record.receiving_mta) {
-            mx_hosts.push(record.receiving_mta.clone());
+        let host = record.receiving_mta.trim();
+        if host.is_empty()
+            || host.eq_ignore_ascii_case(domain)
+            || host.parse::<std::net::IpAddr>().is_ok()
+        {
+            continue;
+        }
+        if !mx_hosts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(host))
+        {
+            mx_hosts.push(host.to_string());
         }
     }
     let failures = failure_counts
@@ -515,17 +881,16 @@ fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<
             },
         )
         .collect::<Vec<_>>();
-    let policy_string = if policy_type == "dane" {
-        vec!["version: TLSA 1 1 1".to_string()]
-    } else if policy_type == "sts" {
-        vec![
-            "version: STSv1".to_string(),
-            "mode: enforce".to_string(),
-            format!("mx: {domain}"),
-        ]
-    } else {
-        vec!["version: TLS 1.2".to_string()]
-    };
+    let mut policy = json!({
+        "policy-type": policy_type,
+        "policy-domain": domain,
+        "mx-host": mx_hosts
+    });
+    if let Some(lines) = policy_string {
+        if let Some(object) = policy.as_object_mut() {
+            object.insert("policy-string".to_string(), json!(lines));
+        }
+    }
     let report = json!({
         "organization-name": "Tide Mail",
         "date-range": {
@@ -535,12 +900,7 @@ fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<
         "contact-info": format!("postmaster@{hostname}"),
         "report-id": format!("{domain}-{end}"),
         "policies": [{
-            "policy": {
-                "policy-type": policy_type,
-                "policy-string": policy_string,
-                "policy-domain": domain,
-                "mx-host": mx_hosts
-            },
+            "policy": policy,
             "summary": {
                 "total-successful-session-count": successes,
                 "total-failure-session-count": records.len() - successes
@@ -552,7 +912,7 @@ fn build_tlsrpt_json(hostname: &str, domain: &str, records: &[TlsEvent]) -> Vec<
 }
 
 fn format_ts(seconds: i64) -> String {
-    mail_parser::DateTime::from_timestamp(seconds).to_rfc822()
+    mail_parser::DateTime::from_timestamp(seconds).to_rfc3339()
 }
 
 fn escape(value: &str) -> String {
@@ -582,6 +942,32 @@ mod tests {
             aspf: "r".into(),
             pct: 100,
             sampled_out: false,
+            envelope_from: None,
+            dkim_domain: None,
+            spf_domain: None,
+            sp: None,
+            np: None,
+            t: None,
+            fo: None,
+        }
+    }
+
+    fn tls_event(success: bool, receiving_mta: &str) -> TlsEvent {
+        TlsEvent {
+            ts: 100,
+            domain: "example.com".into(),
+            rua: vec!["tls@example.com".into()],
+            policy_type: "sts".into(),
+            result_type: if success {
+                String::new()
+            } else {
+                "certificate-expired".into()
+            },
+            sending_mta: "192.0.2.1".into(),
+            receiving_mta: receiving_mta.into(),
+            failure_reason_code: (!success).then(|| "certificate-expired".into()),
+            success,
+            policy_string: Vec::new(),
         }
     }
 
@@ -595,27 +981,61 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_events_by_source() {
+        let mut second = event();
+        second.ts = 101;
+        let xml = String::from_utf8(build_dmarc_xml(
+            "mail.local",
+            "example.com",
+            &[event(), second],
+        ))
+        .unwrap();
+        assert_eq!(xml.matches("<source_ip>").count(), 1);
+        assert!(xml.contains("<count>2</count>"));
+    }
+
+    #[test]
+    fn publishes_dmarc_policy_fields_and_auth_domains() {
+        let mut record = event();
+        record.sp = Some("quarantine".into());
+        record.np = Some("reject".into());
+        record.fo = Some("1".into());
+        record.t = Some("y".into());
+        record.dkim_domain = Some("selector.example.com".into());
+        record.spf_domain = Some("bounce.example.net".into());
+        record.envelope_from = Some("bounce@example.net".into());
+        let xml =
+            String::from_utf8(build_dmarc_xml("mail.local", "example.com", &[record])).unwrap();
+        assert!(xml.contains("<sp>quarantine</sp>"));
+        assert!(xml.contains("<np>reject</np>"));
+        assert!(xml.contains("<fo>1</fo>"));
+        assert!(xml.contains("<t>y</t>"));
+        assert!(
+            xml.contains("<dkim><domain>selector.example.com</domain><result>pass</result></dkim>")
+        );
+        assert!(
+            xml.contains("<spf><domain>bounce.example.net</domain><result>fail</result></spf>")
+        );
+        assert!(xml.contains("<envelope_from>bounce@example.net</envelope_from>"));
+    }
+
+    #[test]
     fn builds_tls_report_json() {
         let raw = build_tlsrpt_json(
             "mail.local",
             "example.com",
-            &[TlsEvent {
-                ts: 100,
-                domain: "example.com".into(),
-                rua: vec!["tls@example.com".into()],
-                policy_type: "sts".into(),
-                result_type: "certificate-expired".into(),
-                sending_mta: "192.0.2.1".into(),
-                receiving_mta: "192.0.2.2".into(),
-                failure_reason_code: Some("certificate-expired".into()),
-                success: false,
-            }],
+            &[tls_event(false, "mx.example.net")],
         );
         let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(value["policies"][0]["policy"]["policy-type"], "sts");
         assert_eq!(
             value["policies"][0]["failure-details"][0]["failed-session-count"],
             1
+        );
+        assert!(
+            value["policies"][0]["policy"]
+                .get("policy-string")
+                .is_none()
         );
     }
 
@@ -625,28 +1045,8 @@ mod tests {
             "mail.local",
             "example.com",
             &[
-                TlsEvent {
-                    ts: 100,
-                    domain: "example.com".into(),
-                    rua: vec!["tls@example.com".into()],
-                    policy_type: "sts".into(),
-                    result_type: String::new(),
-                    sending_mta: "192.0.2.1".into(),
-                    receiving_mta: "192.0.2.2".into(),
-                    failure_reason_code: None,
-                    success: true,
-                },
-                TlsEvent {
-                    ts: 101,
-                    domain: "example.com".into(),
-                    rua: vec!["tls@example.com".into()],
-                    policy_type: "sts".into(),
-                    result_type: "tls-connection-failure".into(),
-                    sending_mta: "192.0.2.1".into(),
-                    receiving_mta: "192.0.2.3".into(),
-                    failure_reason_code: None,
-                    success: false,
-                },
+                tls_event(true, "mx.example.net"),
+                tls_event(false, "mx.example.net"),
             ],
         );
         let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
@@ -658,6 +1058,55 @@ mod tests {
             value["policies"][0]["summary"]["total-failure-session-count"],
             1
         );
+    }
+
+    #[test]
+    fn tls_mx_hosts_exclude_failures_domains_and_ip_addresses() {
+        let mut failed = tls_event(false, "mx.failed.example");
+        failed.receiving_mta = "example.com".into();
+        let raw = build_tlsrpt_json(
+            "mail.local",
+            "example.com",
+            &[
+                tls_event(true, "mx.example.net"),
+                tls_event(true, "192.0.2.10"),
+                failed,
+            ],
+        );
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            value["policies"][0]["policy"]["mx-host"],
+            json!(["mx.example.net"])
+        );
+    }
+
+    #[test]
+    fn tls_policy_type_reports_mixed_policies() {
+        let mut sts = tls_event(true, "mx.example.net");
+        sts.policy_type = "sts".into();
+        let mut dane = tls_event(true, "mx.example.net");
+        dane.policy_type = "dane".into();
+        let raw = build_tlsrpt_json("mail.local", "example.com", &[sts, dane]);
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["policies"][0]["policy"]["policy-type"], "mixed");
+    }
+
+    #[test]
+    fn uses_actual_policy_string_when_available() {
+        let mut record = tls_event(true, "mx.example.net");
+        record.policy_string = vec!["version: STSv1".into(), "mode: enforce".into()];
+        let raw = build_tlsrpt_json("mail.local", "example.com", &[record]);
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            value["policies"][0]["policy"]["policy-string"],
+            json!(["version: STSv1", "mode: enforce"])
+        );
+    }
+
+    #[test]
+    fn formats_rfc3339_timestamps() {
+        assert_eq!(format_ts(1637446921), "2021-11-20T22:22:01Z");
+        assert_eq!(format_ts(0), "1970-01-01T00:00:00Z");
     }
 
     #[test]
@@ -674,5 +1123,102 @@ mod tests {
     #[test]
     fn escapes_xml() {
         assert_eq!(escape("a<b&c"), "a&lt;b&amp;c");
+    }
+
+    fn reports(dir: &Path) -> Arc<Reports> {
+        Reports::new(dir, "mail.local", true, true)
+    }
+
+    fn record(reports: &Reports, source_ip: &str) {
+        reports.record_dmarc(
+            "example.com",
+            &["dmarc@example.com".to_string()],
+            source_ip,
+            "none",
+            "pass",
+            "pass",
+            "example.com",
+            "none",
+            "r",
+            "r",
+            100,
+            false,
+        );
+    }
+
+    #[test]
+    fn keeps_events_when_enqueue_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = reports(dir.path());
+        record(&reports, "192.0.2.1");
+        let sent = reports.drain_dmarc(|_, _, _| false);
+        assert_eq!(sent, 0);
+        assert!(!dir.path().join("dmarc.processing").exists());
+        let queued = read_to_string(dir.path().join("dmarc.jsonl")).unwrap();
+        assert_eq!(queued.lines().count(), 1);
+        assert!(queued.contains("192.0.2.1"));
+        let sent = reports.drain_dmarc(|_, _, _| true);
+        assert_eq!(sent, 1);
+        assert!(!dir.path().join("dmarc.jsonl").exists());
+    }
+
+    #[test]
+    fn keeps_tls_events_when_enqueue_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = reports(dir.path());
+        reports.record_tls_success(
+            "example.com",
+            &["tls@example.com".to_string()],
+            "sts",
+            "192.0.2.1",
+            "mx.example.net",
+        );
+        assert_eq!(reports.drain_tls(|_, _, _| false), 0);
+        assert_eq!(
+            read_to_string(dir.path().join("tlsrpt.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn recovers_processing_files_without_overwriting_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = reports(dir.path());
+        let mut pending = event();
+        pending.domain = "pending.example".into();
+        let mut active = event();
+        active.domain = "active.example".into();
+        std::fs::write(
+            dir.path().join("dmarc.processing"),
+            format!("{}\n", serde_json::to_string(&pending).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dmarc.jsonl"),
+            format!("{}\n", serde_json::to_string(&active).unwrap()),
+        )
+        .unwrap();
+        let sent = reports.drain_dmarc(|_, _, _| true);
+        assert_eq!(sent, 2);
+        assert!(!dir.path().join("dmarc.processing").exists());
+        assert!(!dir.path().join("dmarc.jsonl").exists());
+    }
+
+    #[test]
+    fn moves_malformed_lines_to_bad_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = reports(dir.path());
+        std::fs::write(
+            dir.path().join("dmarc.jsonl"),
+            format!("not-json\n{}\n", serde_json::to_string(&event()).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(reports.drain_dmarc(|_, _, _| true), 1);
+        let bad = read_to_string(dir.path().join("dmarc.bad")).unwrap();
+        assert_eq!(bad.trim(), "not-json");
+        assert!(!dir.path().join("dmarc.jsonl").exists());
     }
 }

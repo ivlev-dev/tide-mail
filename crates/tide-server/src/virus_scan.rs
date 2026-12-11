@@ -7,6 +7,19 @@ use crate::config::AntivirusSettings;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanOutcome {
+    Clean,
+    Infected(String),
+    Unavailable(String),
+}
+
+impl ScanOutcome {
+    pub fn is_clean(&self) -> bool {
+        matches!(self, Self::Clean)
+    }
+}
+
 pub struct VirusScanner {
     settings: AntivirusSettings,
 }
@@ -16,75 +29,126 @@ impl VirusScanner {
         Self { settings }
     }
 
+    #[allow(dead_code)]
     pub fn scan(&self, raw: &[u8]) -> Result<(), String> {
-        if !self.settings.enabled {
-            return Ok(());
+        match self.scan_checked(raw) {
+            ScanOutcome::Clean => Ok(()),
+            ScanOutcome::Infected(reason) => Err(format!("infected: {reason}")),
+            ScanOutcome::Unavailable(reason) => Err(format!("unavailable: {reason}")),
         }
+    }
+
+    pub fn scan_checked(&self, raw: &[u8]) -> ScanOutcome {
+        if !self.settings.enabled {
+            return ScanOutcome::Clean;
+        }
+        let mut outcome = ScanOutcome::Clean;
         if let Some(address) = &self.settings.clamav_addr {
-            scan_clamav(address, raw)?;
+            match scan_clamav(address, raw) {
+                ScanOutcome::Clean => {}
+                ScanOutcome::Infected(reason) => return ScanOutcome::Infected(reason),
+                ScanOutcome::Unavailable(reason) => outcome = ScanOutcome::Unavailable(reason),
+            }
         }
         if let Some(command) = &self.settings.command {
-            scan_command(command, raw)?;
+            match scan_command(command, raw) {
+                ScanOutcome::Clean => {}
+                ScanOutcome::Infected(reason) => return ScanOutcome::Infected(reason),
+                ScanOutcome::Unavailable(reason) => {
+                    if outcome.is_clean() {
+                        outcome = ScanOutcome::Unavailable(reason);
+                    }
+                }
+            }
         }
-        Ok(())
+        outcome
     }
 }
 
-fn scan_clamav(address: &str, raw: &[u8]) -> Result<(), String> {
-    let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .map_err(|error| error.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(30)))
-        .map_err(|error| error.to_string())?;
-    stream
-        .write_all(b"zINSTREAM\0")
-        .map_err(|error| error.to_string())?;
-    for chunk in raw.chunks(64 * 1024) {
-        let length = u32::try_from(chunk.len()).map_err(|_| "chunk too large")?;
-        stream
-            .write_all(&length.to_be_bytes())
-            .map_err(|error| error.to_string())?;
-        stream.write_all(chunk).map_err(|error| error.to_string())?;
+fn scan_clamav(address: &str, raw: &[u8]) -> ScanOutcome {
+    let mut stream = match TcpStream::connect(address) {
+        Ok(stream) => stream,
+        Err(error) => return ScanOutcome::Unavailable(error.to_string()),
+    };
+    if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(30))) {
+        return ScanOutcome::Unavailable(error.to_string());
     }
-    stream
-        .write_all(&0u32.to_be_bytes())
-        .map_err(|error| error.to_string())?;
+    if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(30))) {
+        return ScanOutcome::Unavailable(error.to_string());
+    }
+    if let Err(error) = stream.write_all(b"zINSTREAM\0") {
+        return ScanOutcome::Unavailable(error.to_string());
+    }
+    for chunk in raw.chunks(64 * 1024) {
+        let Ok(length) = u32::try_from(chunk.len()) else {
+            return ScanOutcome::Unavailable("chunk too large".into());
+        };
+        if let Err(error) = stream.write_all(&length.to_be_bytes()) {
+            return ScanOutcome::Unavailable(error.to_string());
+        }
+        if let Err(error) = stream.write_all(chunk) {
+            return ScanOutcome::Unavailable(error.to_string());
+        }
+    }
+    if let Err(error) = stream.write_all(&0u32.to_be_bytes()) {
+        return ScanOutcome::Unavailable(error.to_string());
+    }
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .map_err(|error| error.to_string())?;
+    if let Err(error) = stream.read_to_string(&mut response) {
+        return ScanOutcome::Unavailable(error.to_string());
+    }
     if response.contains("FOUND") {
-        return Err(format!("infected: {}", response.trim()));
+        return ScanOutcome::Infected(response.trim().to_string());
     }
     if response.contains("OK") {
-        Ok(())
+        ScanOutcome::Clean
     } else {
-        Err(format!("unexpected clamav response: {}", response.trim()))
+        ScanOutcome::Unavailable(format!("unexpected clamav response: {}", response.trim()))
     }
 }
 
-fn scan_command(command: &str, raw: &[u8]) -> Result<(), String> {
+fn scan_command(command: &str, raw: &[u8]) -> ScanOutcome {
     let mut parts = command.split_whitespace();
-    let program = parts.next().ok_or("empty antivirus command")?;
-    let mut child = Command::new(program)
+    let Some(program) = parts.next() else {
+        return ScanOutcome::Unavailable("empty antivirus command".into());
+    };
+    let mut child = match Command::new(program)
         .args(parts)
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| error.to_string())?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(raw).map_err(|error| error.to_string())?;
-    }
-    let output = wait_with_timeout(child, COMMAND_TIMEOUT)?;
+    {
+        Ok(child) => child,
+        Err(error) => return ScanOutcome::Unavailable(error.to_string()),
+    };
+    let input_error = match child.stdin.take() {
+        Some(mut stdin) => match stdin.write_all(raw) {
+            Ok(()) => None,
+            Err(error) => Some(error.to_string()),
+        },
+        None => None,
+    };
+    let output = match wait_with_timeout(child, COMMAND_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => return ScanOutcome::Unavailable(error),
+    };
     let text = String::from_utf8_lossy(&output.stdout);
-    if text.contains("FOUND") || !output.status.success() {
-        return Err(format!("infected: {}", text.trim()));
+    if text.contains("FOUND") {
+        return ScanOutcome::Infected(text.trim().to_string());
     }
-    Ok(())
+    if output.status.success() {
+        ScanOutcome::Clean
+    } else if let Some(error) = input_error {
+        ScanOutcome::Unavailable(error)
+    } else {
+        ScanOutcome::Unavailable(format!(
+            "scanner exited with {}: {}",
+            output.status,
+            text.trim()
+        ))
+    }
 }
 
 pub(crate) fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {
@@ -125,10 +189,67 @@ pub(crate) fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<O
 mod tests {
     use super::*;
 
+    fn settings(command: Option<&str>, clamav_addr: Option<&str>) -> AntivirusSettings {
+        AntivirusSettings {
+            enabled: true,
+            async_scan: false,
+            clamav_addr: clamav_addr.map(str::to_string),
+            command: command.map(str::to_string),
+            quarantine_folder: "Quarantine".into(),
+            infected_folder: "Virus".into(),
+        }
+    }
+
     #[test]
     fn disabled_scanner_is_noop() {
         let scanner = VirusScanner::new(AntivirusSettings::default());
         assert!(scanner.scan(b"data").is_ok());
+        assert_eq!(scanner.scan_checked(b"data"), ScanOutcome::Clean);
+    }
+
+    #[test]
+    fn clean_command_reports_clean() {
+        let scanner = VirusScanner::new(settings(Some("true"), None));
+        assert_eq!(scanner.scan_checked(b"data"), ScanOutcome::Clean);
+        assert!(scanner.scan(b"data").is_ok());
+    }
+
+    #[test]
+    fn found_marker_reports_infected() {
+        let scanner = VirusScanner::new(settings(Some("echo FOUND"), None));
+        assert!(matches!(
+            scanner.scan_checked(b"data"),
+            ScanOutcome::Infected(_)
+        ));
+        let error = scanner.scan(b"data").unwrap_err();
+        assert!(error.starts_with("infected:"));
+    }
+
+    #[test]
+    fn failing_command_reports_unavailable() {
+        let scanner = VirusScanner::new(settings(Some("false"), None));
+        assert!(matches!(
+            scanner.scan_checked(b"data"),
+            ScanOutcome::Unavailable(_)
+        ));
+        let error = scanner.scan(b"data").unwrap_err();
+        assert!(error.starts_with("unavailable:"));
+    }
+
+    #[test]
+    fn missing_command_reports_unavailable() {
+        let scanner = VirusScanner::new(settings(Some("/nonexistent/antivirus-scanner"), None));
+        assert!(matches!(
+            scanner.scan_checked(b"data"),
+            ScanOutcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn unavailable_clamav_is_not_infection() {
+        let scanner = VirusScanner::new(settings(None, Some("not-a-valid-address")));
+        let outcome = scanner.scan_checked(b"data");
+        assert!(matches!(outcome, ScanOutcome::Unavailable(_)));
     }
 
     #[test]
