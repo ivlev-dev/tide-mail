@@ -61,6 +61,17 @@ fn main() {
             config.server.lane_capacity_mb
         );
     }
+    if config.server.blob_dir.is_some() && config.blob.backend.eq_ignore_ascii_case("s3") {
+        eprintln!("warning: server.blob_dir игнорируется при blob.backend = \"s3\"");
+    }
+    if !config.server.outbound_enabled && (config.server.dmarc_reports || config.server.tls_rpt) {
+        eprintln!(
+            "warning: DMARC/TLS-RPT отчёты будут накапливаться, но не отправляться без outbound_enabled"
+        );
+    }
+    if config.server.admin_token.is_none() {
+        eprintln!("warning: admin_token не задан, admin API будет отключён");
+    }
     let store_options = {
         let options = StoreOptions::default()
             .with_data_lanes(config.server.data_lanes)
@@ -119,6 +130,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if config.server.http_tls && tls.is_none() {
+        eprintln!("warning: http_tls=true, но TLS-сертификат не настроен; HTTP будет без TLS");
+    }
+    if config.server.smtps_addr.is_some() && tls.is_none() {
+        eprintln!("warning: smtps_addr задан, но TLS не настроен; SMTPS будет недоступен");
+    }
     let email_auth = if config.email_auth.enabled {
         match mail_auth::MessageAuthenticator::new_system_conf() {
             Ok(authenticator) => Some(std::sync::Arc::new(authenticator)),

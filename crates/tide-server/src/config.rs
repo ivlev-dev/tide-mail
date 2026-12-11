@@ -1,8 +1,11 @@
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerSettings,
@@ -25,6 +28,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerSettings {
     pub hostname: String,
     pub data_path: PathBuf,
@@ -197,6 +201,7 @@ impl Default for ServerSettings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmailAuthSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -207,6 +212,7 @@ pub struct EmailAuthSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BurlSettings {
     #[serde(default)]
     pub imap_enabled: bool,
@@ -240,6 +246,7 @@ impl Default for BurlSettings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DkimSettings {
     #[serde(default)]
     pub domain: String,
@@ -258,6 +265,7 @@ pub struct DkimSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpamSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -280,6 +288,7 @@ fn default_reject_threshold() -> f32 {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AntivirusSettings {
     #[serde(default)]
     pub enabled: bool,
@@ -304,6 +313,7 @@ fn default_infected_folder() -> String {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlobSettings {
     #[serde(default)]
     pub backend: String,
@@ -342,6 +352,7 @@ impl DkimSettings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsSettings {
     #[serde(default)]
     pub cert_path: Option<PathBuf>,
@@ -352,6 +363,7 @@ pub struct TlsSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountConfig {
     pub email: String,
     pub password: String,
@@ -370,6 +382,7 @@ impl Config {
     }
 
     fn normalize(&mut self) {
+        self.server.http_addr = self.server.http_addr.trim().to_string();
         if self.server.smtp_addr.as_deref() == Some("") {
             self.server.smtp_addr = None;
         }
@@ -393,7 +406,13 @@ impl Config {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(path, SAMPLE_CONFIG)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            file.write_all(SAMPLE_CONFIG.as_bytes())?;
+            file.sync_all()?;
             return Err(ConfigError::Created(path.display().to_string()));
         }
         Self::load(path)
@@ -403,14 +422,126 @@ impl Config {
         if self.server.hostname.trim().is_empty() {
             return Err(ConfigError::Invalid("hostname is empty".into()));
         }
+        if self
+            .server
+            .hostname
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(ConfigError::Invalid(
+                "hostname must not contain whitespace or control characters".into(),
+            ));
+        }
         if self.server.data_lanes == 0 || self.server.data_lanes > 128 {
             return Err(ConfigError::Invalid("data_lanes must be 1..=128".into()));
         }
-        if self.server.lane_capacity_mb < 4 {
-            return Err(ConfigError::Invalid("lane_capacity_mb must be >= 4".into()));
+        if !(4..=65536).contains(&self.server.lane_capacity_mb) {
+            return Err(ConfigError::Invalid(
+                "lane_capacity_mb must be 4..=65536".into(),
+            ));
         }
-        if self.server.workers == 0 {
-            return Err(ConfigError::Invalid("workers must be >= 1".into()));
+        if self.server.workers == 0 || self.server.workers > 1024 {
+            return Err(ConfigError::Invalid("workers must be 1..=1024".into()));
+        }
+        if !(1..=8760).contains(&self.server.token_ttl_hours) {
+            return Err(ConfigError::Invalid(
+                "token_ttl_hours must be 1..=8760".into(),
+            ));
+        }
+        if self.server.admin_token.as_deref() == Some("") {
+            return Err(ConfigError::Invalid(
+                "admin_token must not be empty when set".into(),
+            ));
+        }
+        if self
+            .server
+            .admin_token_env
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "admin_token_env must not be empty when set".into(),
+            ));
+        }
+        let mut addresses = Vec::new();
+        if !self.server.http_addr.is_empty() {
+            validate_address(&self.server.http_addr, "http_addr")?;
+            addresses.push(&self.server.http_addr);
+        }
+        for (name, address) in [
+            ("smtp_addr", self.server.smtp_addr.as_deref()),
+            ("smtps_addr", self.server.smtps_addr.as_deref()),
+            ("lmtp_addr", self.server.lmtp_addr.as_deref()),
+            ("submission_addr", self.server.submission_addr.as_deref()),
+            ("sync_addr", self.server.sync_addr.as_deref()),
+        ] {
+            if let Some(address) = address {
+                validate_address(address, name)?;
+                addresses.push(address);
+            }
+        }
+        if addresses.is_empty() {
+            return Err(ConfigError::Invalid(
+                "at least one listener address must be enabled".into(),
+            ));
+        }
+        for (index, address) in addresses.iter().enumerate() {
+            if addresses[index + 1..].iter().any(|other| other == address) {
+                return Err(ConfigError::Invalid(format!(
+                    "listener address {address} is used more than once"
+                )));
+            }
+        }
+        if self.server.http_tls
+            && !self.tls.self_signed
+            && (self.tls.cert_path.is_none() || self.tls.key_path.is_none())
+        {
+            return Err(ConfigError::Invalid(
+                "http_tls requires cert_path and key_path or self_signed".into(),
+            ));
+        }
+        if self.tls.cert_path.is_some() != self.tls.key_path.is_some() {
+            return Err(ConfigError::Invalid(
+                "cert_path and key_path must be set together".into(),
+            ));
+        }
+        if self.spam.enabled {
+            if !self.spam.threshold.is_finite() || self.spam.threshold < 0.0 {
+                return Err(ConfigError::Invalid(
+                    "spam.threshold must be a finite non-negative number".into(),
+                ));
+            }
+            if !self.spam.reject_threshold.is_finite()
+                || self.spam.reject_threshold < self.spam.threshold
+            {
+                return Err(ConfigError::Invalid(
+                    "spam.reject_threshold must be finite and >= threshold".into(),
+                ));
+            }
+        }
+        if self.antivirus.enabled
+            && self.antivirus.clamav_addr.is_none()
+            && self.antivirus.command.is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "antivirus.enabled requires clamav_addr or command".into(),
+            ));
+        }
+        if self.blob.backend.eq_ignore_ascii_case("s3")
+            && (self.blob.bucket.is_empty() || self.blob.region.is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "blob.backend=s3 requires bucket and region".into(),
+            ));
+        }
+        if self.burl.imap_enabled
+            && (self.burl.imap_hosts.is_empty()
+                || self.burl.imap_user.is_empty()
+                || self.burl.imap_password.is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "burl.imap_enabled requires imap_hosts, imap_user and imap_password".into(),
+            ));
         }
         if self.dkim.is_enabled()
             && self
@@ -423,16 +554,40 @@ impl Config {
                 "DKIM private key does not exist".into(),
             ));
         }
+        let mut emails = std::collections::HashSet::new();
         for account in &self.accounts {
-            if !account.email.contains('@') || account.password.is_empty() {
+            let email = account.email.trim().to_lowercase();
+            if !email.contains('@') || account.password.is_empty() {
                 return Err(ConfigError::Invalid(format!(
                     "invalid account {}",
+                    account.email
+                )));
+            }
+            if !emails.insert(email) {
+                return Err(ConfigError::Invalid(format!(
+                    "duplicate account {}",
                     account.email
                 )));
             }
         }
         Ok(())
     }
+}
+
+fn validate_address(address: &str, name: &str) -> Result<(), ConfigError> {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return Err(ConfigError::Invalid(format!("{name} must be host:port")));
+    };
+    if host.trim().is_empty() {
+        return Err(ConfigError::Invalid(format!("{name} has empty host")));
+    }
+    let Ok(port) = port.parse::<u16>() else {
+        return Err(ConfigError::Invalid(format!("{name} has invalid port")));
+    };
+    if port == 0 {
+        return Err(ConfigError::Invalid(format!("{name} port must be >= 1")));
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -533,3 +688,95 @@ email = "alice@mail.local"
 password = "change-me"
 name = "Alice"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> Result<Config, ConfigError> {
+        let mut config: Config = toml::from_str(text)?;
+        config.normalize();
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn minimal() -> String {
+        r#"
+[server]
+hostname = "mail.local"
+data_path = "./data/mail.tide"
+data_lanes = 8
+lane_capacity_mb = 512
+workers = 2
+http_addr = "127.0.0.1:8080"
+smtp_addr = "127.0.0.1:2525"
+token_ttl_hours = 168
+outbound_enabled = false
+
+[[accounts]]
+email = "alice@mail.local"
+password = "secret"
+"#
+        .to_string()
+    }
+
+    #[test]
+    fn accepts_minimal_config() {
+        assert!(config(&minimal()).is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = minimal().replace("workers = 2", "workers = 2\nunknown = true");
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_admin_token() {
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nadmin_token = \"\"",
+        );
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_accounts() {
+        let text = format!(
+            "{}\n[[accounts]]\nemail = \"ALICE@mail.local\"\npassword = \"other\"\n",
+            minimal()
+        );
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_listener_port() {
+        let text = minimal().replace("127.0.0.1:2525", "127.0.0.1:0");
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_unpaired_tls_certificate() {
+        let text = format!("{}\n[tls]\ncert_path = \"./cert.pem\"\n", minimal());
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_enabled_antivirus_without_backend() {
+        let text = format!("{}\n[antivirus]\nenabled = true\n", minimal());
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn creates_config_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tide.toml");
+        assert!(matches!(
+            Config::load_or_create(&path),
+            Err(ConfigError::Created(_))
+        ));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
