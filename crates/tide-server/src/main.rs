@@ -8,6 +8,7 @@ mod http;
 mod mime_build;
 mod net;
 mod outbound;
+mod replication;
 mod reporting;
 mod runtime;
 mod scan_queue;
@@ -30,6 +31,7 @@ use crate::auth::Registry;
 use crate::config::Config;
 
 fn main() {
+    let replica_mode = std::env::args().any(|argument| argument == "--replica");
     let config_path = std::env::args()
         .skip(1)
         .find(|argument| !argument.starts_with('-'))
@@ -101,18 +103,56 @@ fn main() {
             options
         }
     };
-    let db = loop {
-        match Db::open(&config.server.data_path, store_options.clone()) {
-            Ok(db) => break db,
-            Err(tide_store::StoreError::Locked) if config.server.standby => {
-                eprintln!("standby: database is locked by primary, retrying");
-                std::thread::sleep(std::time::Duration::from_secs(
-                    config.server.standby_retry_secs.max(1),
-                ));
+    let mut _fence: Option<replication::FenceGuard> = None;
+    let db = if replica_mode {
+        match replication::run(&config, store_options.clone()) {
+            Ok(promoted) => {
+                _fence = promoted.fence;
+                promoted.db
             }
             Err(error) => {
-                eprintln!("не удалось открыть хранилище: {error}");
+                eprintln!("replica: {error}");
                 std::process::exit(1);
+            }
+        }
+    } else {
+        if let Some(path) = &config.server.fencing_path {
+            loop {
+                match replication::acquire_fence(path) {
+                    Ok(Some(guard)) => {
+                        _fence = Some(guard);
+                        break;
+                    }
+                    Ok(None) if config.server.standby => {
+                        eprintln!("standby: fencing lock is held by primary, retrying");
+                        std::thread::sleep(std::time::Duration::from_secs(
+                            config.server.standby_retry_secs.max(1),
+                        ));
+                    }
+                    Ok(None) => {
+                        eprintln!("fencing lock is held by another process");
+                        std::process::exit(1);
+                    }
+                    Err(error) => {
+                        eprintln!("fencing: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        loop {
+            match Db::open(&config.server.data_path, store_options.clone()) {
+                Ok(db) => break db,
+                Err(tide_store::StoreError::Locked) if config.server.standby => {
+                    eprintln!("standby: database is locked by primary, retrying");
+                    std::thread::sleep(std::time::Duration::from_secs(
+                        config.server.standby_retry_secs.max(1),
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("не удалось открыть хранилище: {error}");
+                    std::process::exit(1);
+                }
             }
         }
     };

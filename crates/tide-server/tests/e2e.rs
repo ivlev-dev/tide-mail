@@ -11,6 +11,7 @@ use tide_proto::{
     SendWithAttachmentsRequest, SyncOperation, flags_mode, op_kind,
 };
 use tide_smtp::SmtpClient;
+use tide_store::{Db, StoreOptions};
 use tide_sync::{ClientEvent, ClientSession};
 
 struct Server {
@@ -486,4 +487,186 @@ fn smtp_http_and_sync_end_to_end() {
     );
     assert_eq!(status, 200);
     assert_eq!(SearchResponse::decode(&body).unwrap().hits.len(), 1);
+}
+
+#[test]
+fn replication_streams_messages() {
+    let primary = start_server();
+    let directory = tempfile::tempdir().unwrap();
+    let replica_path = directory.path().join("mail.tide");
+    let replica_http = free_port();
+    let config = format!(
+        r#"
+[server]
+hostname = "replica.local"
+data_path = "{data}"
+data_lanes = 2
+lane_capacity_mb = 8
+workers = 1
+http_addr = "127.0.0.1:{http}"
+smtp_addr = ""
+submission_addr = ""
+sync_addr = ""
+token_ttl_hours = 24
+outbound_enabled = false
+admin_token = "admin"
+
+[tls]
+self_signed = false
+
+[email_auth]
+enabled = false
+
+[spam]
+enabled = false
+
+[antivirus]
+enabled = false
+
+[replica]
+primary_url = "http://{primary}"
+admin_token = "admin"
+poll_interval_ms = 50
+auto_promote = false
+allow_http = true
+"#,
+        data = replica_path.display(),
+        http = replica_http,
+        primary = primary.http
+    );
+    let config_path = directory.path().join("replica.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .arg("--replica")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let state_path = replica_path.with_file_name("replica.state.json");
+    for _ in 0..200 {
+        if state_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(state_path.exists(), "replica did not bootstrap");
+
+    let mut smtp = SmtpClient::connect(primary.smtp.as_str()).unwrap();
+    assert_eq!(smtp.read_reply().unwrap().code, 220);
+    smtp.ehlo("client.local").unwrap();
+    let raw = b"From: bob@example.com\r\nTo: alice@mail.local\r\nSubject: Replicated\r\nDate: Tue, 25 Nov 2025 12:00:00 +0000\r\nMessage-ID: <replica@example.com>\r\n\r\nReplicated body\r\n";
+    smtp.send_message("bob@example.com", &["alice@mail.local".into()], raw)
+        .unwrap();
+    smtp.quit().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let db = Db::open(
+        &replica_path,
+        StoreOptions::default()
+            .with_data_lanes(2)
+            .with_lane_capacity(8 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(db.index_size(), 1);
+    let ids = db.message_ids();
+    let message = db.get_message(&ids[0]).unwrap().unwrap();
+    assert_eq!(message.subject, "Replicated");
+}
+
+#[test]
+fn replication_promotes_after_primary_failure() {
+    let mut primary = start_server();
+    let directory = tempfile::tempdir().unwrap();
+    let replica_path = directory.path().join("mail.tide");
+    let replica_http = free_port();
+    let fence = directory.path().join("fence.lock");
+    let config = format!(
+        r#"
+[server]
+hostname = "replica.local"
+data_path = "{data}"
+data_lanes = 2
+lane_capacity_mb = 8
+workers = 1
+http_addr = "127.0.0.1:{http}"
+smtp_addr = ""
+submission_addr = ""
+sync_addr = ""
+token_ttl_hours = 24
+outbound_enabled = false
+admin_token = "admin"
+
+[tls]
+self_signed = false
+
+[email_auth]
+enabled = false
+
+[spam]
+enabled = false
+
+[antivirus]
+enabled = false
+
+[replica]
+primary_url = "http://{primary}"
+admin_token = "admin"
+poll_interval_ms = 50
+auto_promote = true
+promote_after_secs = 1
+fencing_path = "{fence}"
+allow_http = true
+"#,
+        data = replica_path.display(),
+        http = replica_http,
+        primary = primary.http,
+        fence = fence.display()
+    );
+    let config_path = directory.path().join("replica.toml");
+    std::fs::write(&config_path, config).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tide"))
+        .arg("--replica")
+        .arg(&config_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let state_path = replica_path.with_file_name("replica.state.json");
+    for _ in 0..200 {
+        if state_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(state_path.exists(), "replica did not bootstrap");
+
+    let mut smtp = SmtpClient::connect(primary.smtp.as_str()).unwrap();
+    assert_eq!(smtp.read_reply().unwrap().code, 220);
+    smtp.ehlo("client.local").unwrap();
+    let raw = b"From: bob@example.com\r\nTo: alice@mail.local\r\nSubject: Promoted\r\nDate: Tue, 25 Nov 2025 12:00:00 +0000\r\nMessage-ID: <promote@example.com>\r\n\r\nPromoted body\r\n";
+    smtp.send_message("bob@example.com", &["alice@mail.local".into()], raw)
+        .unwrap();
+    smtp.quit().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = primary.child.kill();
+    let _ = primary.child.wait();
+
+    let address = format!("127.0.0.1:{replica_http}");
+    let mut promoted = false;
+    for _ in 0..200 {
+        if TcpStream::connect(&address).is_ok() {
+            let (status, body) = http_request(&address, "GET", "/health", None, b"");
+            if status == 200 && String::from_utf8_lossy(&body).contains("\"messages\":1") {
+                promoted = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(promoted, "replica did not promote");
 }

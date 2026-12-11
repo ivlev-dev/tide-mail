@@ -52,6 +52,10 @@ standby_retry_secs = 2
 
 Это даёт автоматический failover для общего volume. Разделяемого консенсуса нет; split-brain предотвращается `flock`.
 
+## HA: потоковая репликация
+
+Для RPO≈0 используйте `tide --replica`: primary отдаёт lane-байты через admin API, реплика continuously дочитывает их и при потере primary может автоматически стать primary при настроенном `fencing_path`. Подробности — [replication.md](replication.md).
+
 ## HA: backup + orchestrator
 
 Если общего volume нет, используйте актив-пассив через backup:
@@ -62,7 +66,7 @@ standby_retry_secs = 2
 - standby восстанавливает последний backup и запускается;
 - `/health` используется как liveness, `/ready` — как readiness.
 
-Это даёт RPO = интервал backup, RTO = время restore + старт. Для RPO≈0 нужна потоковая репликация lane-логов или внешний shared block storage с fencing; потоковая репликация не реализована и остаётся в roadmap.
+Это даёт RPO = интервал backup, RTO = время restore + старт. Для RPO≈0 используйте потоковую репликацию lane-логов: см. [replication.md](replication.md).
 
 ## Рекомендации
 

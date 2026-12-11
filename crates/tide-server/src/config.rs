@@ -27,6 +27,8 @@ pub struct Config {
     pub burl: BurlSettings,
     #[serde(default)]
     pub outbound: OutboundSettings,
+    #[serde(default)]
+    pub replica: ReplicaSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +107,8 @@ pub struct ServerSettings {
     pub audit_log_enabled: bool,
     #[serde(default)]
     pub audit_log_path: Option<PathBuf>,
+    #[serde(default)]
+    pub fencing_path: Option<PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -198,6 +202,7 @@ impl Default for ServerSettings {
             auth_lockout_seconds: default_auth_lockout(),
             audit_log_enabled: true,
             audit_log_path: None,
+            fencing_path: None,
         }
     }
 }
@@ -360,6 +365,50 @@ pub struct OutboundSettings {
     pub auth_user: String,
     #[serde(default)]
     pub auth_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplicaSettings {
+    #[serde(default)]
+    pub primary_url: String,
+    #[serde(default)]
+    pub admin_token: Option<String>,
+    #[serde(default = "default_replica_poll")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_true")]
+    pub auto_promote: bool,
+    #[serde(default = "default_promote_after")]
+    pub promote_after_secs: u64,
+    #[serde(default)]
+    pub fencing_path: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_http: bool,
+    #[serde(default = "default_true")]
+    pub replicate_blobs: bool,
+}
+
+fn default_replica_poll() -> u64 {
+    1000
+}
+
+fn default_promote_after() -> u64 {
+    30
+}
+
+impl Default for ReplicaSettings {
+    fn default() -> Self {
+        Self {
+            primary_url: String::new(),
+            admin_token: None,
+            poll_interval_ms: 1000,
+            auto_promote: true,
+            promote_after_secs: 30,
+            fencing_path: None,
+            allow_http: false,
+            replicate_blobs: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -560,6 +609,24 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "outbound.auth_user and outbound.auth_password must be set together".into(),
             ));
+        }
+        if !self.replica.primary_url.is_empty() {
+            if !(self.replica.primary_url.starts_with("http://")
+                || self.replica.primary_url.starts_with("https://"))
+            {
+                return Err(ConfigError::Invalid(
+                    "replica.primary_url must start with http:// or https://".into(),
+                ));
+            }
+            if self.replica.auto_promote
+                && self.replica.fencing_path.is_none()
+                && self.server.fencing_path.is_none()
+            {
+                return Err(ConfigError::Invalid(
+                    "replica.auto_promote requires replica.fencing_path or server.fencing_path"
+                        .into(),
+                ));
+            }
         }
         if self.dkim.is_enabled()
             && self
@@ -789,6 +856,20 @@ password = "secret"
     fn rejects_enabled_antivirus_without_backend() {
         let text = format!("{}\n[antivirus]\nenabled = true\n", minimal());
         assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_auto_promote_without_fencing() {
+        let text = format!(
+            "{}\n[replica]\nprimary_url = \"http://127.0.0.1:8080\"\nauto_promote = true\nallow_http = true\n",
+            minimal()
+        );
+        assert!(config(&text).is_err());
+        let text = format!(
+            "{}\n[replica]\nprimary_url = \"http://127.0.0.1:8080\"\nauto_promote = true\nallow_http = true\nfencing_path = \"/tmp/tide.fence\"\n",
+            minimal()
+        );
+        assert!(config(&text).is_ok());
     }
 
     #[test]

@@ -62,6 +62,11 @@ Authorization: Bearer <token>
 | POST | `/v1/admin/backup` | — | `AckResponse` |
 | POST | `/v1/admin/gc-blobs` | — | `AckResponse` |
 | POST | `/v1/admin/rescan` | — | `AckResponse` |
+| POST | `/v1/admin/replica/status` | — | JSON `ReplicationStatus` |
+| POST | `/v1/admin/replica/read` | JSON `{lane,offset,length}` | `application/octet-stream` |
+| POST | `/v1/admin/replica/snapshot` | — | `mail.tide` + заголовок `X-Tide-Replica` |
+| POST | `/v1/admin/replica/blobs` | — | JSON `{ids}` |
+| POST | `/v1/admin/replica/blob` | JSON `{id}` | `application/octet-stream` |
 
 `account_id` во всех запросах должен совпадать с аккаунтом токена. Исключение — ACL/shared-эндпоинты: `account_id` остаётся аккаунтом вызывающего, а `owner_account_id` задаёт владельца общей папки.
 
@@ -177,3 +182,5 @@ let body = login.encode()?;
 ## Админ-API
 
 `POST /v1/admin/snapshot`, `/compact`, `/backup`, `/gc-blobs`, `/rescan` требуют `X-Admin-Token`. Если `admin_token` не задан, админ-API отключён. `/rescan` доступен только при `antivirus.async_scan`; `/backup` требует `server.backup_dir`.
+
+Реплика использует `X-Admin-Token` и эндпоинты `/v1/admin/replica/*`; они отдают сырые байты lane и blob, поэтому HTTP-соединение должно быть доверенным (TLS или localhost). Подробности — [replication.md](replication.md).

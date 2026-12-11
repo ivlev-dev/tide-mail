@@ -130,6 +130,21 @@ pub struct StoreStats {
     pub messages: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicaLane {
+    pub lane: u16,
+    pub head: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicationStatus {
+    pub uuid: String,
+    pub generation: u64,
+    pub file_size: u64,
+    pub lanes: Vec<ReplicaLane>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct LanePosition {
     lane: u16,
@@ -632,6 +647,79 @@ impl Db {
         let slot = (fnv1a(account_id.as_bytes()) % u64::from(data_lanes)) as u16;
         let lane_id = FIRST_DATA_LANE + slot;
         inner.lanes[lane_id as usize].clone()
+    }
+
+    pub async fn replication_status(&self) -> Result<ReplicationStatus, StoreError> {
+        let inner = self.state();
+        let mut lanes = Vec::with_capacity(inner.lanes.len());
+        for (lane_id, lane) in inner.lanes.iter().enumerate() {
+            let info = lane.info().await?;
+            lanes.push(ReplicaLane {
+                lane: lane_id as u16,
+                head: info.head,
+                seq: info.seq,
+            });
+        }
+        Ok(ReplicationStatus {
+            uuid: hex(&inner.superblock.uuid),
+            generation: inner.generation.load(Ordering::Relaxed),
+            file_size: inner.mmap.len() as u64,
+            lanes,
+        })
+    }
+
+    pub fn read_lane_range(
+        &self,
+        lane_id: u16,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.read_lane_range_checked(None, lane_id, offset, length)
+    }
+
+    pub fn read_lane_range_checked(
+        &self,
+        expected_uuid: Option<&str>,
+        lane_id: u16,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        let inner = self.state();
+        if let Some(uuid) = expected_uuid {
+            if uuid != hex(&inner.superblock.uuid) {
+                return Err(StoreError::Config("replication uuid changed".into()));
+            }
+        }
+        let superblock = &inner.superblock;
+        if lane_id >= superblock.lane_count {
+            return Err(StoreError::Config("lane out of range".into()));
+        }
+        let base = lane_base(superblock, lane_id)?;
+        let end = base
+            .checked_add(superblock.lane_capacity)
+            .ok_or_else(|| StoreError::Config("lane end overflow".into()))?;
+        if offset < base || offset.saturating_add(length) > end {
+            return Err(StoreError::Config("range outside lane".into()));
+        }
+        let start =
+            usize::try_from(offset).map_err(|_| StoreError::Config("offset overflow".into()))?;
+        let length =
+            usize::try_from(length).map_err(|_| StoreError::Config("length overflow".into()))?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| StoreError::Config("range overflow".into()))?;
+        if end > inner.mmap.len() {
+            return Err(StoreError::Config("range outside file".into()));
+        }
+        Ok(inner.mmap[start..end].to_vec())
+    }
+
+    pub fn blob_ids(&self) -> Result<Vec<String>, StoreError> {
+        self.state().blobs.list_ids()
+    }
+
+    pub fn blob_data(&self, id: &str) -> Result<Vec<u8>, StoreError> {
+        self.state().blobs.get(id)
     }
 
     pub async fn append_message(&self, message: Message) -> Result<Receipt, StoreError> {
@@ -1640,6 +1728,33 @@ impl Db {
         Ok(removed)
     }
 
+    pub async fn replica_snapshot_to(
+        &self,
+        target: impl AsRef<Path>,
+    ) -> Result<ReplicationStatus, StoreError> {
+        let _guard = self.gate.write().await;
+        self.snapshot_locked().await?;
+        let target = target.as_ref();
+        std::fs::create_dir_all(target)?;
+        let source = self.state();
+        std::fs::copy(source.path.as_path(), target.join("mail.tide"))?;
+        let mut lanes = Vec::with_capacity(source.lanes.len());
+        for (lane_id, lane) in source.lanes.iter().enumerate() {
+            let info = lane.info().await?;
+            lanes.push(ReplicaLane {
+                lane: lane_id as u16,
+                head: info.head,
+                seq: info.seq,
+            });
+        }
+        Ok(ReplicationStatus {
+            uuid: hex(&source.superblock.uuid),
+            generation: source.generation.load(Ordering::Relaxed),
+            file_size: source.mmap.len() as u64,
+            lanes,
+        })
+    }
+
     pub async fn backup_to(&self, target: impl AsRef<Path>) -> Result<StoreStats, StoreError> {
         let _guard = self.gate.write().await;
         self.snapshot_locked().await?;
@@ -1648,10 +1763,32 @@ impl Db {
         let source = self.state();
         std::fs::copy(source.path.as_path(), target.join("mail.tide"))?;
         source.blobs.copy_to(&target.join("blobs"))?;
+        let mut lanes = Vec::with_capacity(source.lanes.len());
+        for (lane_id, lane) in source.lanes.iter().enumerate() {
+            let info = lane.info().await?;
+            lanes.push(ReplicaLane {
+                lane: lane_id as u16,
+                head: info.head,
+                seq: info.seq,
+            });
+        }
+        let lanes_json = lanes
+            .iter()
+            .map(|lane| {
+                format!(
+                    "{{\"lane\":{},\"head\":{},\"seq\":{}}}",
+                    lane.lane, lane.head, lane.seq
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let manifest = format!(
-            "{{\"format\":\"tide-backup\",\"generation\":{},\"messages\":{},\"created_at\":{}}}\n",
+            "{{\"format\":\"tide-backup\",\"uuid\":\"{}\",\"generation\":{},\"messages\":{},\"file_size\":{},\"lanes\":[{}],\"created_at\":{}}}\n",
+            hex(&source.superblock.uuid),
             source.generation.load(Ordering::Relaxed),
             source.index.len(),
+            source.mmap.len(),
+            lanes_json,
             crate::batch::now_millis()
         );
         std::fs::write(target.join("manifest.json"), manifest)?;
@@ -2363,6 +2500,14 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2469,6 +2614,30 @@ mod tests {
         futures::executor::block_on(db.compact()).unwrap();
         let hits = db.search(&SearchQuery::new().account("alice").similarity(&[1.0, 0.0]));
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn replication_status_and_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Replica", "body"))
+            .unwrap();
+        let status = futures::executor::block_on(db.replication_status()).unwrap();
+        assert_eq!(status.lanes.len(), 2 + options().data_lanes as usize);
+        let data_lane = status
+            .lanes
+            .iter()
+            .find(|lane| lane.lane >= FIRST_DATA_LANE)
+            .unwrap();
+        assert!(data_lane.head > 0);
+        let bytes = db.read_lane_range(data_lane.lane, data_lane.head - 64, 64);
+        assert_eq!(bytes.unwrap().len(), 64);
+        let snapshot = directory.path().join("snapshot");
+        futures::executor::block_on(db.replica_snapshot_to(&snapshot)).unwrap();
+        drop(db);
+        let replica = Db::open(snapshot.join("mail.tide"), options()).unwrap();
+        assert_eq!(replica.index_size(), 1);
     }
 
     #[test]

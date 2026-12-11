@@ -311,6 +311,14 @@ impl ApiError {
         }
     }
 
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            code: 409,
+            message: message.into(),
+        }
+    }
+
     fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: 403,
@@ -532,6 +540,83 @@ async fn route(
                 )
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))
+            }
+            "/v1/admin/replica/status" => {
+                let status = app
+                    .db
+                    .replication_status()
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
+                send_json(conn, 200, &status)
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))
+            }
+            "/v1/admin/replica/read" => {
+                let request: crate::replication::ReadRequest =
+                    serde_json::from_slice(&request.body)
+                        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                let data = app
+                    .db
+                    .read_lane_range_checked(
+                        Some(&request.uuid),
+                        request.lane,
+                        request.offset,
+                        request.length,
+                    )
+                    .map_err(|error| {
+                        if error.to_string().contains("uuid changed") {
+                            ApiError::conflict("replication uuid changed")
+                        } else {
+                            ApiError::bad_request(error.to_string())
+                        }
+                    })?;
+                send_bytes(conn, 200, "application/octet-stream", data)
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))
+            }
+            "/v1/admin/replica/blobs" => {
+                let ids = app
+                    .db
+                    .blob_ids()
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
+                send_json(conn, 200, &crate::replication::BlobList { ids })
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))
+            }
+            "/v1/admin/replica/blob" => {
+                let request: crate::replication::BlobRequest =
+                    serde_json::from_slice(&request.body)
+                        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+                let data = app
+                    .db
+                    .blob_data(&request.id)
+                    .map_err(|error| ApiError::not_found(error.to_string()))?;
+                send_bytes(conn, 200, "application/octet-stream", data)
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))
+            }
+            "/v1/admin/replica/snapshot" => {
+                let dir = app
+                    .config
+                    .server
+                    .data_path
+                    .with_file_name(format!("replica-snapshot-{}", Uuid::new_v4()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let status = app
+                    .db
+                    .replica_snapshot_to(&dir)
+                    .await
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
+                let result = send_file(
+                    conn,
+                    &dir.join("mail.tide"),
+                    &serde_json::to_string(&status)
+                        .map_err(|error| ApiError::internal(error.to_string()))?,
+                )
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()));
+                let _ = std::fs::remove_dir_all(&dir);
+                result
             }
             _ => Err(ApiError::not_found("unknown admin endpoint")),
         };
@@ -1370,6 +1455,49 @@ async fn send_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     send_response_owned(conn, status, content_type, body.to_vec()).await
+}
+
+async fn send_json<T: serde::Serialize>(
+    conn: &mut BufferedConn,
+    status: u16,
+    value: &T,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    send_response_owned(conn, status, "application/json", body).await
+}
+
+async fn send_bytes(
+    conn: &mut BufferedConn,
+    status: u16,
+    content_type: &str,
+    body: Vec<u8>,
+) -> std::io::Result<()> {
+    send_response_owned(conn, status, content_type, body).await
+}
+
+async fn send_file(
+    conn: &mut BufferedConn,
+    path: &std::path::Path,
+    replica_status: &str,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    let length = std::fs::metadata(path)?.len();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nX-Tide-Replica: {replica_status}\r\nConnection: close\r\nAccess-Control-Allow-Origin: {}\r\n\r\n",
+        conn.cors_origin()
+    );
+    conn.write_owned(headers.into_bytes()).await?;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        conn.write_owned(buffer[..read].to_vec()).await?;
+    }
+    Ok(())
 }
 
 async fn send_response_owned(

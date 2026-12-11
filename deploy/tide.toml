@@ -20,10 +20,21 @@ dmarc_reports = true
 tls_rpt = true
 # admin_token = "change-me"
 # backup_dir = "/data/backups"
+# fencing_path = "/shared/tide/primary.lock"
 
 [outbound]
 # auth_user = "relay-user"
 # auth_password = "change-me"
+
+[replica]
+# primary_url = "https://mail-primary.example.com:8080"
+# admin_token = "change-me"
+# poll_interval_ms = 1000
+# auto_promote = true
+# promote_after_secs = 30
+# fencing_path = "/shared/tide/primary.lock"
+# allow_http = false
+# replicate_blobs = true
 
 [tls]
 self_signed = true

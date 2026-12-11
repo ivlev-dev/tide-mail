@@ -48,6 +48,7 @@
 | `auth_lockout_seconds` | u64 | длительность блокировки AUTH |
 | `audit_log_enabled` | bool | запись audit log |
 | `audit_log_path` | path? | файл audit log |
+| `fencing_path` | path? | общий lock-файл для primary/replica; обязателен для auto promotion |
 
 Конфиг загружается с `deny_unknown_fields`: неизвестный ключ — ошибка запуска. При первом создании `tide.toml` получает права `0600`. Валидируются адреса, уникальность listener-адресов, `workers` (1..1024), `token_ttl_hours`, `data_lanes`, дубли аккаунтов и обязательные поля секций. CORS по умолчанию закрыт (`Access-Control-Allow-Origin: null`).
 
@@ -105,6 +106,21 @@ auth_password = "relay-password"
 ```
 
 Если заданы оба ключа, outbound выполняет `AUTH LOGIN` только после успешного `STARTTLS`. Пара должна быть задана целиком; иначе конфиг не проходит валидацию.
+
+## `[replica]`
+
+```toml
+primary_url = "https://mail-primary.example.com:8080"
+# admin_token = "change-me"
+poll_interval_ms = 1000
+auto_promote = true
+promote_after_secs = 30
+fencing_path = "/shared/tide/primary.lock"
+allow_http = false
+replicate_blobs = true
+```
+
+Используется только при запуске `tide --replica`. `primary_url` обязателен, начинается с `http://` или `https://`; для `http://` нужен `allow_http = true`. `auto_promote` требует `fencing_path` (в `[replica]` или `[server]`). `admin_token` по умолчанию берётся из `server.admin_token`. Подробности — [replication.md](replication.md).
 
 ## `[antivirus]`
 

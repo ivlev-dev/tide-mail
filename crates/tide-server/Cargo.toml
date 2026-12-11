@@ -21,6 +21,7 @@ psl.workspace = true
 percent-encoding = "2"
 bincode.workspace = true
 hickory-resolver.workspace = true
+libc.workspace = true
 mail-auth.workspace = true
 mail-parser.workspace = true
 tokio.workspace = true

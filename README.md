@@ -183,6 +183,7 @@ with smtplib.SMTP("127.0.0.1", 2525) as smtp:
 - [Blob-store вложений](docs/blob-store.md)
 - [Antivirus scanning](docs/antivirus.md)
 - [Backup и HA](docs/backup-ha.md)
+- [Репликация](docs/replication.md)
 - [Sharded index](docs/index-sharding.md)
 - [RFC coverage](docs/rfc.md)
 - [Аудит безопасности](docs/security.md)
@@ -215,12 +216,12 @@ E2E-тест (`crates/tide-server/tests/e2e.rs`) поднимает сервер
 - Blob-store вложений, ClamAV/external antivirus, backup API, account-sharded индекс.
 - Векторный поиск: `POST /v1/messages/embedding` и `/v1/search/similar` (косинусная близость), эмбеддинги в `META embedding:<id>` и снапшоте.
 - ACL на папки: READ=1/WRITE=2/MANAGE=4, общие папки в `/v1/mailboxes`, `/v1/shared/messages/list`.
+- Потоковая репликация lane-логов: `tide --replica`, snapshot + tail, автоматический promotion с fencing.
 - Rate limit, audit log и admin API.
 
 ## Roadmap
 
 - JMAP-совместимый шлюз — не реализован.
-- Потоковая репликация lane-логов — не реализована.
 
 ## Лицензия
 
