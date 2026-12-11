@@ -12,9 +12,12 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
+const POSTING_SHARDS: usize = 16;
 const SUBJECT_WEIGHT: f64 = 2.5;
 const BODY_WEIGHT: f64 = 1.0;
 const FROM_WEIGHT: f64 = 1.5;
+const TO_WEIGHT: f64 = 1.2;
+const CC_WEIGHT: f64 = 1.0;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SearchQuery {
@@ -23,7 +26,13 @@ pub struct SearchQuery {
     pub subject: Option<String>,
     pub body: Option<String>,
     pub from: Option<String>,
+    pub to: Option<String>,
+    pub cc: Option<String>,
     pub text: Option<String>,
+    pub flags_required: u64,
+    pub flags_excluded: u64,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
     pub limit: usize,
     pub offset: usize,
     pub include_deleted: bool,
@@ -59,6 +68,36 @@ impl SearchQuery {
 
     pub fn from(mut self, text: impl Into<String>) -> Self {
         self.from = Some(text.into());
+        self
+    }
+
+    pub fn to(mut self, text: impl Into<String>) -> Self {
+        self.to = Some(text.into());
+        self
+    }
+
+    pub fn cc(mut self, text: impl Into<String>) -> Self {
+        self.cc = Some(text.into());
+        self
+    }
+
+    pub fn flags_required(mut self, flags: u64) -> Self {
+        self.flags_required = flags;
+        self
+    }
+
+    pub fn flags_excluded(mut self, flags: u64) -> Self {
+        self.flags_excluded = flags;
+        self
+    }
+
+    pub fn date_from(mut self, date: i64) -> Self {
+        self.date_from = Some(date);
+        self
+    }
+
+    pub fn date_to(mut self, date: i64) -> Self {
+        self.date_to = Some(date);
         self
     }
 
@@ -140,20 +179,9 @@ impl From<&Message> for Doc {
             account_id: message.account_id.clone(),
             mailbox: message.mailbox.clone(),
             subject: message.subject.clone(),
-            from: message
-                .from
-                .iter()
-                .map(|address| {
-                    if let Some(name) = &address.name {
-                        format!("{name} <{}>", address.email)
-                    } else {
-                        address.email.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", "),
-            to: String::new(),
-            cc: String::new(),
+            from: format_addresses(&message.from),
+            to: format_addresses(&message.to),
+            cc: format_addresses(&message.cc),
             from_addresses: message.from.clone(),
             to_addresses: message.to.clone(),
             cc_addresses: message.cc.clone(),
@@ -165,6 +193,20 @@ impl From<&Message> for Doc {
             body: message.body_text.clone(),
         }
     }
+}
+
+fn format_addresses(addresses: &[tide_core::Address]) -> String {
+    addresses
+        .iter()
+        .map(|address| {
+            if let Some(name) = &address.name {
+                format!("{name} <{}>", address.email)
+            } else {
+                address.email.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl Doc {
@@ -201,7 +243,9 @@ struct Postings {
 impl Default for Postings {
     fn default() -> Self {
         Self {
-            shards: vec![ahash::AHashMap::new()],
+            shards: (0..POSTING_SHARDS)
+                .map(|_| ahash::AHashMap::new())
+                .collect(),
         }
     }
 }
@@ -249,6 +293,8 @@ pub struct SearchIndex {
     body_terms: Postings,
     from_terms: Postings,
     to_terms: Postings,
+    #[serde(default)]
+    cc_terms: Postings,
     total_length: u64,
     active_docs: u64,
 }
@@ -287,15 +333,22 @@ impl SearchIndex {
         let subject_terms = tokenize_counts(&doc.subject);
         let body_terms = tokenize_counts(&doc.body);
         let from_terms = tokenize_counts(&doc.from);
+        let to_terms = tokenize_counts(&doc.to);
+        let cc_terms = tokenize_counts(&doc.cc);
         let length = subject_terms
             .iter()
             .chain(body_terms.iter())
+            .chain(from_terms.iter())
+            .chain(to_terms.iter())
+            .chain(cc_terms.iter())
             .map(|(_, count)| *count)
             .sum::<u32>();
 
         add_terms(&mut self.subject_terms, doc_id, subject_terms);
         add_terms(&mut self.body_terms, doc_id, body_terms);
         add_terms(&mut self.from_terms, doc_id, from_terms);
+        add_terms(&mut self.to_terms, doc_id, to_terms);
+        add_terms(&mut self.cc_terms, doc_id, cc_terms);
         let doc_id_value = doc.id.clone();
         self.slots.push(Slot {
             doc,
@@ -350,8 +403,12 @@ impl SearchIndex {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {
+        self.search_page(query).0
+    }
+
+    pub fn search_page(&self, query: &SearchQuery) -> (Vec<SearchHit>, usize) {
         if self.slots.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let mut constraints: Vec<HashSet<u32>> = Vec::new();
         let mut scored_terms: Vec<(TermSource, Arc<str>)> = Vec::new();
@@ -362,7 +419,7 @@ impl SearchIndex {
                 collect_docs(&self.subject_terms, &term, &mut docs);
                 collect_docs(&self.body_terms, &term, &mut docs);
                 if docs.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), 0);
                 }
                 constraints.push(docs);
                 scored_terms.push((TermSource::Text, term));
@@ -372,7 +429,7 @@ impl SearchIndex {
             for term in tokenize(text) {
                 let docs = docs_for(&self.subject_terms, &term);
                 if docs.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), 0);
                 }
                 constraints.push(docs);
                 scored_terms.push((TermSource::Subject, term));
@@ -382,7 +439,7 @@ impl SearchIndex {
             for term in tokenize(text) {
                 let docs = docs_for(&self.body_terms, &term);
                 if docs.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), 0);
                 }
                 constraints.push(docs);
                 scored_terms.push((TermSource::Body, term));
@@ -392,10 +449,30 @@ impl SearchIndex {
             for term in tokenize(text) {
                 let docs = docs_for(&self.from_terms, &term);
                 if docs.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), 0);
                 }
                 constraints.push(docs);
                 scored_terms.push((TermSource::From, term));
+            }
+        }
+        if let Some(text) = query.to.as_deref() {
+            for term in tokenize(text) {
+                let docs = docs_for(&self.to_terms, &term);
+                if docs.is_empty() {
+                    return (Vec::new(), 0);
+                }
+                constraints.push(docs);
+                scored_terms.push((TermSource::To, term));
+            }
+        }
+        if let Some(text) = query.cc.as_deref() {
+            for term in tokenize(text) {
+                let docs = docs_for(&self.cc_terms, &term);
+                if docs.is_empty() {
+                    return (Vec::new(), 0);
+                }
+                constraints.push(docs);
+                scored_terms.push((TermSource::Cc, term));
             }
         }
 
@@ -415,7 +492,7 @@ impl SearchIndex {
             for set in &constraints {
                 smallest.retain(|doc| set.contains(doc));
                 if smallest.is_empty() {
-                    return Vec::new();
+                    return (Vec::new(), 0);
                 }
             }
             smallest.into_iter().collect()
@@ -452,6 +529,24 @@ impl SearchIndex {
             if !query.include_deleted && slot.doc.flags & tide_core::flags::DELETED != 0 {
                 return None;
             }
+            if query.flags_required != 0
+                && slot.doc.flags & query.flags_required != query.flags_required
+            {
+                return None;
+            }
+            if query.flags_excluded != 0 && slot.doc.flags & query.flags_excluded != 0 {
+                return None;
+            }
+            if let Some(from) = query.date_from {
+                if slot.doc.date < from {
+                    return None;
+                }
+            }
+            if let Some(to) = query.date_to {
+                if slot.doc.date > to {
+                    return None;
+                }
+            }
             let score = if scored_terms.is_empty() {
                 1.0
             } else {
@@ -463,6 +558,8 @@ impl SearchIndex {
                         }
                         TermSource::Body => (tf(&self.body_terms, term, doc_id), BODY_WEIGHT),
                         TermSource::From => (tf(&self.from_terms, term, doc_id), FROM_WEIGHT),
+                        TermSource::To => (tf(&self.to_terms, term, doc_id), TO_WEIGHT),
+                        TermSource::Cc => (tf(&self.cc_terms, term, doc_id), CC_WEIGHT),
                         TermSource::Text => (
                             tf(&self.subject_terms, term, doc_id)
                                 + tf(&self.body_terms, term, doc_id),
@@ -501,6 +598,7 @@ impl SearchIndex {
                 .then_with(|| left.0.cmp(&right.0))
         };
         let limit = query.limit.clamp(1, MAX_LIMIT);
+        let total = scored.len();
         let keep = (query.offset.saturating_add(limit)).min(scored.len());
         if scored.len() > keep && keep > 0 {
             scored.select_nth_unstable_by(keep, comparator);
@@ -511,7 +609,7 @@ impl SearchIndex {
             .iter()
             .map(|(source, term, _)| (*source, term.clone()))
             .collect::<Vec<_>>();
-        scored
+        let hits = scored
             .into_iter()
             .skip(query.offset)
             .take(limit)
@@ -529,7 +627,8 @@ impl SearchIndex {
                     snippet: make_snippet(&slot.doc, &scored_terms_plain),
                 })
             })
-            .collect()
+            .collect();
+        (hits, total)
     }
 }
 
@@ -538,6 +637,8 @@ enum TermSource {
     Subject,
     Body,
     From,
+    To,
+    Cc,
     Text,
 }
 
@@ -546,6 +647,8 @@ fn df_for(source: TermSource, index: &SearchIndex, term: &str) -> usize {
         TermSource::Subject => index.subject_terms.get(term).map_or(0, Vec::len),
         TermSource::Body => index.body_terms.get(term).map_or(0, Vec::len),
         TermSource::From => index.from_terms.get(term).map_or(0, Vec::len),
+        TermSource::To => index.to_terms.get(term).map_or(0, Vec::len),
+        TermSource::Cc => index.cc_terms.get(term).map_or(0, Vec::len),
         TermSource::Text => {
             let mut docs = HashSet::new();
             collect_docs(&index.subject_terms, term, &mut docs);
@@ -594,7 +697,7 @@ fn make_snippet(doc: &Doc, terms: &[(TermSource, Arc<str>)]) -> String {
         TermSource::Body | TermSource::Text => {
             lower_body.contains(term.as_ref()).then_some(term.as_ref())
         }
-        TermSource::From => None,
+        TermSource::From | TermSource::To | TermSource::Cc => None,
     });
     let Some(needle) = needle else {
         return truncate_chars(&doc.body, 180);
@@ -955,6 +1058,7 @@ pub struct ShardedIndex {
 struct CachedSearch {
     version: u64,
     hits: Vec<SearchHit>,
+    total: usize,
 }
 
 impl Default for ShardedIndex {
@@ -1167,15 +1271,19 @@ impl ShardedIndex {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {
+        self.search_page(query).0
+    }
+
+    pub fn search_page(&self, query: &SearchQuery) -> (Vec<SearchHit>, usize) {
         if let Some(account) = &query.account_id {
             let shard = self.shard_for(account);
             let version = self.versions[shard].load(std::sync::atomic::Ordering::Relaxed);
             if let Some(cached) = self.caches[shard].read().get(query) {
                 if cached.version == version {
-                    return cached.hits.clone();
+                    return (cached.hits.clone(), cached.total);
                 }
             }
-            let hits = self.shards[shard].read().search(query);
+            let (hits, total) = self.shards[shard].read().search_page(query);
             let mut cache = self.caches[shard].write();
             if cache.len() > 128 {
                 cache.clear();
@@ -1185,17 +1293,18 @@ impl ShardedIndex {
                 CachedSearch {
                     version,
                     hits: hits.clone(),
+                    total,
                 },
             );
-            return hits;
+            return (hits, total);
         }
         let version = self.version.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(cached) = self.cache.read().get(query) {
             if cached.version == version {
-                return cached.hits.clone();
+                return (cached.hits.clone(), cached.total);
             }
         }
-        let hits = self.search_uncached(query);
+        let (hits, total) = self.search_uncached_page(query);
         let mut cache = self.cache.write();
         if cache.len() > 512 {
             cache.clear();
@@ -1205,22 +1314,32 @@ impl ShardedIndex {
             CachedSearch {
                 version,
                 hits: hits.clone(),
+                total,
             },
         );
-        hits
+        (hits, total)
     }
 
     fn search_uncached(&self, query: &SearchQuery) -> Vec<SearchHit> {
+        self.search_uncached_page(query).0
+    }
+
+    fn search_uncached_page(&self, query: &SearchQuery) -> (Vec<SearchHit>, usize) {
         let limit = query.limit.clamp(1, MAX_LIMIT);
-        let mut hits = self
+        let per_shard = self
             .shards
             .par_iter()
-            .flat_map_iter(|shard| {
+            .map(|shard| {
                 let mut shard_query = query.clone();
                 shard_query.limit = (query.offset + limit).min(MAX_LIMIT);
                 shard_query.offset = 0;
-                shard.read().search(&shard_query)
+                shard.read().search_page(&shard_query)
             })
+            .collect::<Vec<_>>();
+        let total = per_shard.iter().map(|(_, total)| *total).sum();
+        let mut hits = per_shard
+            .into_iter()
+            .flat_map(|(hits, _)| hits)
             .collect::<Vec<_>>();
         hits.sort_by(|left, right| {
             right
@@ -1229,7 +1348,10 @@ impl ShardedIndex {
                 .then_with(|| right.date.cmp(&left.date))
                 .then_with(|| left.id.cmp(&right.id))
         });
-        hits.into_iter().skip(query.offset).take(limit).collect()
+        (
+            hits.into_iter().skip(query.offset).take(limit).collect(),
+            total,
+        )
     }
 }
 
@@ -1327,5 +1449,98 @@ mod tests {
         let hits = index.search(&SearchQuery::new().text("new"));
         assert_eq!(hits.len(), 1);
         assert!(index.search(&SearchQuery::new().text("old")).is_empty());
+    }
+
+    #[test]
+    fn reports_total_before_pagination() {
+        let mut index = SearchIndex::new();
+        index.insert(&message("1", "a", "quarterly report", "body"));
+        index.insert(&message("2", "a", "quarterly plan", "body"));
+        index.insert(&message("3", "a", "quarterly review", "body"));
+        let (hits, total) =
+            index.search_page(&SearchQuery::new().account("a").text("quarterly").limit(1));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn indexes_to_and_cc() {
+        let mut index = SearchIndex::new();
+        let mut message = message("1", "a", "hello", "world");
+        message.to = vec![Address {
+            email: "bob@example.com".into(),
+            name: Some("Bob".into()),
+        }];
+        message.cc = vec![Address {
+            email: "carol@example.com".into(),
+            name: None,
+        }];
+        index.insert(&message);
+        assert_eq!(
+            index
+                .search(&SearchQuery::new().to("bob@example.com"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            index
+                .search(&SearchQuery::new().cc("carol@example.com"))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn filters_flags_and_dates() {
+        let mut index = SearchIndex::new();
+        let mut first = message("1", "a", "hello", "world");
+        first.flags = tide_core::flags::SEEN;
+        first.date = 1_000;
+        let mut second = message("2", "a", "hello", "world");
+        second.flags = tide_core::flags::FLAGGED;
+        second.date = 2_000;
+        index.insert(&first);
+        index.insert(&second);
+        let hits = index.search(
+            &SearchQuery::new()
+                .text("hello")
+                .flags_required(tide_core::flags::SEEN),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "1");
+        let hits = index.search(
+            &SearchQuery::new()
+                .text("hello")
+                .flags_excluded(tide_core::flags::FLAGGED),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "1");
+        let hits = index.search(&SearchQuery::new().text("hello").date_from(1_500));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "2");
+        let hits = index.search(&SearchQuery::new().text("hello").date_to(1_500));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "1");
+    }
+
+    #[test]
+    fn uses_sixteen_postings_shards() {
+        let index = SearchIndex::new();
+        assert_eq!(index.subject_terms.shards.len(), POSTING_SHARDS);
+        assert_eq!(index.body_terms.shards.len(), POSTING_SHARDS);
+        assert_eq!(index.from_terms.shards.len(), POSTING_SHARDS);
+        assert_eq!(index.to_terms.shards.len(), POSTING_SHARDS);
+        assert_eq!(index.cc_terms.shards.len(), POSTING_SHARDS);
+    }
+
+    #[test]
+    fn sharded_index_reports_total_across_shards() {
+        let index = ShardedIndex::new(4);
+        index.insert(&message("1", "alice", "invoice", "body"));
+        index.insert(&message("2", "bob", "invoice", "body"));
+        index.insert(&message("3", "carol", "other", "body"));
+        let (hits, total) = index.search_page(&SearchQuery::new().text("invoice").limit(1));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(total, 2);
     }
 }

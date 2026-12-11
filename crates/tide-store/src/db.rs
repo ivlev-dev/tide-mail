@@ -1034,6 +1034,10 @@ impl Db {
         self.state().index.search(query)
     }
 
+    pub fn search_page(&self, query: &SearchQuery) -> (Vec<SearchHit>, usize) {
+        self.state().index.search_page(query)
+    }
+
     pub fn message_ids(&self) -> Vec<String> {
         self.state().index.ids()
     }
