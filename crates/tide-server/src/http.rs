@@ -10,8 +10,8 @@ use tide_proto::{
     Account as ProtoAccount, AckResponse, AuthRequest, AuthResponse, DeleteRequest, ErrorResponse,
     FlagsRequest, FolderCreateRequest, FolderDeleteRequest, FolderListRequest, FolderRenameRequest,
     GetMessageRequest, GetMessageResponse, ListRequest, ListResponse, Mailbox, MailboxListRequest,
-    MailboxListResponse, MoveRequest, SearchHit as ProtoSearchHit, SearchRequest, SearchResponse,
-    SendRequest, SendResponse, SendWithAttachmentsRequest, flags_mode,
+    MailboxListResponse, MoveRequest, RefreshRequest, SearchHit as ProtoSearchHit, SearchRequest,
+    SearchResponse, SendRequest, SendResponse, SendWithAttachmentsRequest, flags_mode,
 };
 use tide_store::{SearchQuery, StoreError};
 use uuid::Uuid;
@@ -89,8 +89,18 @@ async fn handle_connection(
         return Ok(());
     }
     loop {
-        let Some(request) = read_request(&mut conn).await? else {
-            return Ok(());
+        let request = match read_request(&mut conn).await {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("too large") {
+                    send_error(&mut conn, 413, 413, "request body too large").await?;
+                } else {
+                    send_error(&mut conn, 400, 400, "invalid http request").await?;
+                }
+                return Ok(());
+            }
         };
         conn.set_cors_origin(
             app.security
@@ -156,7 +166,15 @@ async fn read_request(conn: &mut BufferedConn) -> std::io::Result<Option<HttpReq
         .get("content-length")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
-    if content_length > MAX_BODY {
+    let chunked = header_map
+        .get("transfer-encoding")
+        .map(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        })
+        .unwrap_or(false);
+    if !chunked && content_length > MAX_BODY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "request body too large",
@@ -172,15 +190,67 @@ async fn read_request(conn: &mut BufferedConn) -> std::io::Result<Option<HttpReq
         connection == "keep-alive"
     };
     conn.set_keep_alive(keep_alive);
-    let body = monoio::time::timeout(BODY_READ_TIMEOUT, conn.read_exact(content_length, MAX_BODY))
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timed out"))??;
+    let body = if chunked {
+        monoio::time::timeout(BODY_READ_TIMEOUT, read_chunked_body(conn, MAX_BODY))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timed out")
+            })??
+    } else {
+        monoio::time::timeout(BODY_READ_TIMEOUT, conn.read_exact(content_length, MAX_BODY))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "body read timed out")
+            })??
+    };
     Ok(Some(HttpRequest {
         method,
         path: path.split('?').next().unwrap_or("/").to_string(),
         headers: header_map,
         body,
     }))
+}
+
+async fn read_chunked_body(conn: &mut BufferedConn, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = conn
+            .read_line(128)
+            .await?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunk size"))?;
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "chunk size"))?;
+        let size_text = text.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
+        })?;
+        if size == 0 {
+            loop {
+                let trailer = conn.read_line(8192).await?.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunk trailer")
+                })?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok(body);
+        }
+        if body.len().saturating_add(size) > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "request body too large",
+            ));
+        }
+        let chunk = conn.read_exact(size, max).await?;
+        body.extend_from_slice(&chunk);
+        let crlf = conn.read_exact(2, 2).await?;
+        if crlf != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid chunk terminator",
+            ));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -311,6 +381,7 @@ async fn route(
                     .auth_guard
                     .record_success(peer.ip(), &auth.account_id);
                 let token = app.registry.issue_token(&account.id);
+                let refresh_token = app.registry.issue_refresh_token(&account.id);
                 if let Some(audit) = &app.security.audit {
                     audit.record(
                         "auth.login",
@@ -319,7 +390,7 @@ async fn route(
                 }
                 let response = AuthResponse {
                     token,
-                    refresh_token: None,
+                    refresh_token: Some(refresh_token),
                     expires_at: crate::auth::now_millis() + app.registry.token_ttl_seconds() * 1000,
                     account: to_proto_account(&account),
                 };
@@ -340,6 +411,21 @@ async fn route(
                 return Err(ApiError::from(error));
             }
         }
+    }
+
+    if request.path == "/v1/auth/refresh" && request.method == "POST" {
+        let refresh = RefreshRequest::decode(&request.body)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        let (token, refresh_token, account) = app.registry.refresh(&refresh.refresh_token)?;
+        let response = AuthResponse {
+            token,
+            refresh_token: Some(refresh_token),
+            expires_at: crate::auth::now_millis() + app.registry.token_ttl_seconds() * 1000,
+            account: to_proto_account(&account),
+        };
+        return send_proto(conn, 200, response)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()));
     }
 
     if request.path.starts_with("/v1/admin/") {
@@ -627,6 +713,9 @@ async fn route(
                 .limit(request.limit.clamp(1, 500) as usize)
                 .offset(request.offset as usize)
                 .include_deleted(request.include_deleted);
+            if request.unread_only {
+                query = query.flags_excluded(tide_core::flags::SEEN);
+            }
             if let Some(ref mailbox) = request.mailbox {
                 query = query.mailbox(mailbox.clone());
             }
@@ -635,8 +724,14 @@ async fn route(
                 .mailbox
                 .as_deref()
                 .and_then(|mailbox| stats.mailboxes.get(mailbox))
-                .map_or(stats.total, |mailbox| mailbox.total);
-            let hits = app.db.search(&query);
+                .map_or(stats.total, |mailbox| {
+                    if request.unread_only {
+                        mailbox.unread
+                    } else {
+                        mailbox.total
+                    }
+                });
+            let (hits, _) = app.db.search_page(&query);
             let messages = hits
                 .iter()
                 .filter_map(|hit| app.db.get_message_meta(&hit.id))
@@ -701,7 +796,7 @@ async fn route(
             if let Some(mailbox) = request.mailbox {
                 query = query.mailbox(mailbox);
             }
-            let hits = app.db.search(&query);
+            let (hits, total) = app.db.search_page(&query);
             let mut proto_hits = Vec::new();
             for hit in &hits {
                 if let Some(meta) = app.db.get_message_meta(&hit.id) {
@@ -716,7 +811,7 @@ async fn route(
                 conn,
                 200,
                 SearchResponse {
-                    total: proto_hits.len() as u64,
+                    total: total as u64,
                     took_micros: started.elapsed().as_micros() as u64,
                     hits: proto_hits,
                 },
@@ -737,9 +832,12 @@ async fn route(
                     continue;
                 }
                 let flags = match request.mode {
+                    flags_mode::SET => request.flags,
                     flags_mode::ADD => meta.flags | request.flags,
                     flags_mode::REMOVE => meta.flags & !request.flags,
-                    _ => request.flags,
+                    _ => {
+                        return Err(ApiError::bad_request("unknown flags mode"));
+                    }
                 };
                 app.db.update_flags(&id, flags).await?;
                 affected += 1;
@@ -791,7 +889,11 @@ async fn route(
             if request.raw.is_empty() {
                 return Err(ApiError::bad_request("empty message"));
             }
+            if request.raw.len() > 64 * 1024 * 1024 {
+                return Err(ApiError::too_large("message is too large"));
+            }
             validate_envelope(&request.envelope_from, &request.envelope_to)?;
+            ensure_sender(&account, &request.envelope_from)?;
             let (message_id, queued) = send_raw(
                 app,
                 &account,
@@ -818,6 +920,7 @@ async fn route(
                 return Err(ApiError::too_large("attachments are too large"));
             }
             validate_envelope(&request.envelope_from, &request.envelope_to)?;
+            ensure_sender(&account, &request.envelope_from)?;
             let raw = crate::mime_build::build_message(
                 &account.email,
                 &request.envelope_to,
@@ -827,6 +930,9 @@ async fn route(
                 &request.attachments,
             )
             .map_err(ApiError::bad_request)?;
+            if raw.len() > 64 * 1024 * 1024 {
+                return Err(ApiError::too_large("message is too large"));
+            }
             let (message_id, queued) = send_raw(
                 app,
                 &account,
@@ -889,31 +995,38 @@ async fn send_raw(
     .await?;
     app.db.append_message_with_blobs(message).await?;
     let mut queued = false;
-    if let Some(outbound) = app.outbound.as_ref() {
-        for recipient in envelope_to {
+    let external = envelope_to
+        .iter()
+        .filter(|recipient| app.registry.account(recipient).is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    if !external.is_empty() {
+        let Some(outbound) = app.outbound.as_ref() else {
+            return Err(ApiError::bad_request("outbound delivery is disabled"));
+        };
+        for recipient in external {
             let mut job = crate::outbound::OutboundQueue::job(
                 envelope_from.to_string(),
-                recipient.clone(),
+                recipient,
                 raw.clone(),
             );
             job.message_id = id.clone();
-            if app.registry.account(recipient).is_none() && outbound.enqueue(job) {
-                queued = true;
+            if !outbound.enqueue(job) {
+                return Err(ApiError::unavailable("outbound queue is full"));
             }
+            queued = true;
         }
     }
     for recipient in envelope_to {
         if let Some(target) = app.registry.account(recipient) {
-            if target.id != account.id {
-                let copy = parse_message_blocking(
-                    raw.clone(),
-                    target.id.clone(),
-                    "INBOX".to_string(),
-                    Uuid::new_v4().to_string(),
-                )
-                .await?;
-                app.db.append_message_with_blobs(copy).await?;
-            }
+            let copy = parse_message_blocking(
+                raw.clone(),
+                target.id.clone(),
+                "INBOX".to_string(),
+                Uuid::new_v4().to_string(),
+            )
+            .await?;
+            app.db.append_message_with_blobs(copy).await?;
         }
     }
     Ok((id, queued))
@@ -990,6 +1103,19 @@ fn validate_envelope(from: &str, to: &[String]) -> Result<(), ApiError> {
         })?;
     }
     Ok(())
+}
+
+fn ensure_sender(account: &Account, from: &str) -> Result<(), ApiError> {
+    if from.is_empty() {
+        return Err(ApiError::bad_request("empty envelope sender"));
+    }
+    if account.email.eq_ignore_ascii_case(from) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "envelope sender does not match the authenticated account",
+        ))
+    }
 }
 
 fn bearer_token(request: &HttpRequest) -> Option<String> {

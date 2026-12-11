@@ -25,6 +25,14 @@ struct Token {
     expires_at: i64,
 }
 
+#[derive(Debug, Clone)]
+struct RefreshToken {
+    account_id: String,
+    expires_at: i64,
+}
+
+const REFRESH_TTL_SECONDS: i64 = 30 * 24 * 3600;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("неверный email или пароль")]
@@ -39,6 +47,7 @@ pub struct Registry {
     accounts: Vec<Account>,
     by_email: HashMap<String, usize>,
     tokens: RwLock<HashMap<String, Token>>,
+    refresh_tokens: RwLock<HashMap<String, RefreshToken>>,
     token_ttl_seconds: i64,
 }
 
@@ -73,6 +82,7 @@ impl Registry {
             accounts,
             by_email,
             tokens: RwLock::new(HashMap::new()),
+            refresh_tokens: RwLock::new(HashMap::new()),
             token_ttl_seconds: (token_ttl_hours as i64).saturating_mul(3600),
         }))
     }
@@ -124,6 +134,52 @@ impl Registry {
             },
         );
         token
+    }
+
+    pub fn issue_refresh_token(&self, account_id: &str) -> String {
+        let token = Uuid::new_v4().to_string();
+        let now = now_millis() / 1000;
+        let expires_at = now + REFRESH_TTL_SECONDS;
+        let mut tokens = self.refresh_tokens.write();
+        if tokens.len() >= 4096 {
+            tokens.retain(|_, entry| entry.expires_at > now);
+        }
+        tokens.insert(
+            token.clone(),
+            RefreshToken {
+                account_id: account_id.to_string(),
+                expires_at,
+            },
+        );
+        token
+    }
+
+    pub fn refresh(&self, refresh_token: &str) -> Result<(String, String, Account), AuthError> {
+        let now = now_millis() / 1000;
+        let account_id = {
+            let mut tokens = self.refresh_tokens.write();
+            let entry = tokens
+                .get(refresh_token)
+                .cloned()
+                .ok_or(AuthError::InvalidToken)?;
+            if entry.expires_at < now {
+                tokens.remove(refresh_token);
+                return Err(AuthError::InvalidToken);
+            }
+            tokens.remove(refresh_token);
+            entry.account_id
+        };
+        let account = self
+            .account_by_id(&account_id)
+            .cloned()
+            .ok_or(AuthError::InvalidToken)?;
+        let token = self.issue_token(&account.id);
+        let refresh = self.issue_refresh_token(&account.id);
+        Ok((token, refresh, account))
+    }
+
+    pub fn revoke_refresh_token(&self, token: &str) {
+        self.refresh_tokens.write().remove(token);
     }
 
     pub fn validate_token(&self, token: &str) -> Result<Account, AuthError> {
@@ -185,6 +241,20 @@ mod tests {
         );
         registry.revoke_token(&token);
         assert!(registry.validate_token(&token).is_err());
+    }
+
+    #[test]
+    fn refreshes_tokens_once() {
+        let registry = registry();
+        let account = registry
+            .authenticate("alice@example.com", "secret")
+            .unwrap();
+        let refresh = registry.issue_refresh_token(&account.id);
+        let (token, next_refresh, account) = registry.refresh(&refresh).unwrap();
+        assert_eq!(account.email, "alice@example.com");
+        assert!(registry.validate_token(&token).is_ok());
+        assert!(registry.refresh(&refresh).is_err());
+        assert!(registry.refresh(&next_refresh).is_ok());
     }
 
     #[test]
