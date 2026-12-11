@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -171,16 +171,26 @@ impl BlobStore {
                 file.take(length).read_to_end(&mut data)?;
                 Ok(data)
             }
-            Backend::S3 { .. } => {
-                let data = self.get(id)?;
-                let start = usize::try_from(offset)
-                    .unwrap_or(usize::MAX)
-                    .min(data.len());
-                let end = start
-                    .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
-                    .min(data.len());
-                Ok(data[start..end].to_vec())
-            }
+            Backend::S3 {
+                store,
+                runtime,
+                prefix,
+            } => runtime
+                .block_on(async {
+                    let path = object_path(prefix, id);
+                    let size = store.head(&path).await?.size;
+                    let end = offset.saturating_add(length).min(size);
+                    if offset >= end {
+                        return Ok(Vec::new());
+                    }
+                    let options = GetOptions {
+                        range: Some(GetRange::Bounded(offset..end)),
+                        ..GetOptions::default()
+                    };
+                    let result = store.get_opts(&path, options).await?;
+                    Ok(result.bytes().await?.to_vec())
+                })
+                .map_err(|error: object_store::Error| StoreError::Internal(error.to_string())),
         }
     }
 
