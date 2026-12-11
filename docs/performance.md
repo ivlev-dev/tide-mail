@@ -19,19 +19,19 @@ cargo run --release -p tide-store --example bench
 ## Результат на тестовой машине
 
 ```text
-messages=5000 append=110ms (45546/s) snapshot=20ms search100=2.3ms hits=5000 reopen=9ms
-same-account concurrent messages=16000 append=155ms (103309/s) apply_pending=16000
-multi-account concurrent messages=16000 append=106ms (151225/s)
+messages=5000 append=224ms (22335/s) snapshot=19ms search100=12.3ms hits=5000 reopen=9.7ms
+same-account concurrent messages=16000 append=158ms (101112/s) apply_pending=16000
+multi-account concurrent messages=16000 append=165ms (97025/s)
 ```
 
 | Метрика | Значение |
 |---|---|
-| durable append, один поток | ~45 000 msg/s |
-| group commit, same account | ~103 000 msg/s |
-| group commit, 8 accounts | ~151 000 msg/s |
-| snapshot 5k | ~20 мс |
-| поиск, 100 запросов | ~2.3 мс |
-| reopen со снапшотом | ~9 мс |
+| durable append, один поток | ~22 000 msg/s |
+| group commit, same account | ~101 000 msg/s |
+| group commit, 8 accounts | ~97 000 msg/s |
+| snapshot 5k | ~19 мс |
+| поиск, 100 запросов | ~12 мс |
+| reopen со снапшотом | ~10 мс |
 
 Цифры зависят от диска: `RWF_DSYNC` упирается в fsync/кэш накопителя. На NVMe результаты выше, на HDD — ниже.
 
@@ -71,6 +71,26 @@ multi-account concurrent messages=16000 append=106ms (151225/s)
 33. **DashMap для catalog/changes.** Убраны глобальные `RwLock` с горячего пути apply.
 34. **Postings на 16 шардов.** FNV-1a по терму распределяет обновления; отдельного общего хеша/одного shard больше нет.
 35. **`encode_message` с capacity.** `Message::encode_to` пишет в буфер, рассчитанный по `raw + body`.
+
+## Оптимизация RAM и скорости (декабрь 2026)
+
+Замеры на текущей машине, release, `cargo run --release -p tide-store --example mem_probe`:
+
+| Писем | До: RSS после flush / peak | После: RSS после flush / peak |
+|---:|---:|---:|
+| 20 000 | 165 МБ / 223 МБ | 71 МБ / 86 МБ |
+| 50 000 | 404 МБ / 549 МБ | 172 МБ / 199 МБ |
+| 100 000 | — | 304 МБ / 355 МБ |
+
+Что изменено:
+
+1. **Из индекса убран полный `body`.** Индексируются термы, в `Doc` остаётся короткий preview (160 символов). Сниппет для страницы поиска собирается из payload только для top-k (`Db::search_page`), а не хранится для каждого письма в RAM.
+2. **Change log компактнее:** entries больше не хранят subject/from/to/cc/snippet; метаданные гидрируются из индекса при `sync_changes`. Лимит снижен до 20 000 на аккаунт, при потере истории sync получает `InvalidState` вместо молчаливого пропуска.
+3. **Fast path для list:** запрос без текстовых термов и эмбеддинга фильтрует и сортирует по дате без BM25-скоринга.
+4. **`from`/`to`/`cc` больше не дублируются** строкой и `Vec<Address>`; строка собирается только для выдачи top-k.
+5. **Snippets on demand:** индекс не хранит body; поиск с текстом декодирует до `limit` сообщений для сниппетов. Это trade-off: RAM ниже, latency поиска зависит от размера письма.
+
+Поиск/list после изменений (50k писем): `search` ~10.8 мс, `list100` ~9.6 мс. До изменений: `search` ~11.1 мс. Ingest/append не ухудшился.
 
 ## Узкие места
 

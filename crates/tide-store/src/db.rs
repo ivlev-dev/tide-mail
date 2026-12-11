@@ -165,7 +165,7 @@ struct Snapshot {
     lanes: Vec<LanePosition>,
 }
 
-const SNAPSHOT_VERSION: u32 = 7;
+const SNAPSHOT_VERSION: u32 = 9;
 const SNAPSHOT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -1150,11 +1150,21 @@ impl Db {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {
-        self.state().index.search(query)
+        self.search_page(query).0
     }
 
     pub fn search_page(&self, query: &SearchQuery) -> (Vec<SearchHit>, usize) {
-        self.state().index.search_page(query)
+        let inner = self.state();
+        let (mut hits, total) = inner.index.search_page(query);
+        if query.wants_snippet() {
+            let terms = crate::index::snippet_terms(query);
+            for hit in &mut hits {
+                if let Ok(Some(message)) = Self::get_message_inner(&inner, &hit.id) {
+                    hit.snippet = crate::index::snippet_for_body(&message.body_text, &terms);
+                }
+            }
+        }
+        (hits, total)
     }
 
     pub fn message_ids(&self) -> Vec<String> {
@@ -1488,9 +1498,12 @@ impl Db {
                     entries: Vec::new(),
                     next_seq: since_seq,
                     has_more: false,
+                    history_lost: false,
                 };
             }
         };
+        let first_seq = entries.first().map_or(0, |entry| entry.seq);
+        let history_lost = since_seq > 0 && first_seq > since_seq.saturating_add(1);
         let limit = limit.max(1) as usize;
         let start = entries.partition_point(|entry| entry.seq <= since_seq);
         let mut end = (start + limit).min(entries.len());
@@ -1500,23 +1513,39 @@ impl Db {
                 end += 1;
             }
         }
-        let selected = entries[start..end].to_vec();
+        let mut selected = entries[start..end].to_vec();
+        for entry in &mut selected {
+            if !entry.deleted && entry.subject.is_empty() {
+                if let Some(meta) = inner.index.get_meta(&entry.message_id) {
+                    entry.hydrate(&meta);
+                }
+            }
+        }
         let next_seq = selected.last().map_or(since_seq, |entry| entry.seq);
         let has_more = end < entries.len();
         ChangesPage {
             entries: selected,
             next_seq,
             has_more,
+            history_lost,
         }
     }
 
     pub fn all_changes(&self, account_id: &str) -> Vec<ChangeEntry> {
         let inner = self.state();
-        inner
+        let mut entries = inner
             .changes
             .get(account_id)
             .map(|entries| entries.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for entry in &mut entries {
+            if !entry.deleted && entry.subject.is_empty() {
+                if let Some(meta) = inner.index.get_meta(&entry.message_id) {
+                    entry.hydrate(&meta);
+                }
+            }
+        }
+        entries
     }
 
     pub async fn delete_message(&self, id: &str) -> Result<Receipt, StoreError> {
@@ -2404,7 +2433,7 @@ fn apply_acl(acls: &mut HashMap<String, u64>, key: &str, payload: &[u8]) {
     }
 }
 
-const MAX_CHANGES_PER_ACCOUNT: usize = 100_000;
+const MAX_CHANGES_PER_ACCOUNT: usize = 20_000;
 
 fn push_change(changes: &DashMap<String, Vec<ChangeEntry>>, entry: ChangeEntry) {
     let mut entries = changes.entry(entry.account_id.clone()).or_default();
@@ -2614,6 +2643,25 @@ mod tests {
         futures::executor::block_on(db.compact()).unwrap();
         let hits = db.search(&SearchQuery::new().account("alice").similarity(&[1.0, 0.0]));
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn search_hydrates_snippet_from_message_body() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message(
+            "1",
+            "alice",
+            "Invoice",
+            "payment terms and invoice body",
+        ))
+        .unwrap();
+        let hits = db.search(&SearchQuery::new().account("alice").text("invoice"));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("invoice"));
+        let meta = db.get_message_meta("1").unwrap();
+        assert!(meta.snippet.contains("payment"));
     }
 
     #[test]

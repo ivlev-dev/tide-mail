@@ -47,7 +47,7 @@ impl ChangeEntry {
             date: doc.date,
             flags: doc.flags,
             size: doc.size,
-            snippet: doc.body.chars().take(160).collect(),
+            snippet: doc.snippet.clone(),
             deleted: kind == kind::DELETE,
         }
     }
@@ -59,16 +59,16 @@ impl ChangeEntry {
             message_id: meta.id.clone(),
             account_id: meta.account_id.clone(),
             mailbox: meta.mailbox.clone(),
-            thread_id: meta.thread_id.clone(),
-            message_id_header: meta.message_id_header.clone(),
-            subject: meta.subject.clone(),
-            from: meta.from.clone(),
-            to: meta.to.clone(),
-            cc: meta.cc.clone(),
+            thread_id: String::new(),
+            message_id_header: String::new(),
+            subject: String::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
             date: meta.date,
             flags: meta.flags,
             size: meta.size,
-            snippet: meta.snippet.clone(),
+            snippet: String::new(),
             deleted: kind == kind::DELETE,
         }
     }
@@ -80,18 +80,33 @@ impl ChangeEntry {
             message_id: message.id.clone(),
             account_id: message.account_id.clone(),
             mailbox: message.mailbox.clone(),
-            thread_id: message.thread_id.clone(),
-            message_id_header: message.message_id.clone(),
-            subject: message.subject.clone(),
-            from: message.from.clone(),
-            to: message.to.clone(),
-            cc: message.cc.clone(),
+            thread_id: String::new(),
+            message_id_header: String::new(),
+            subject: String::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            cc: Vec::new(),
             date: message.date,
             flags: message.flags,
             size: message.size,
-            snippet: message.body_text.chars().take(160).collect(),
+            snippet: String::new(),
             deleted: false,
         }
+    }
+
+    pub fn hydrate(&mut self, meta: &crate::index::DocMeta) {
+        self.account_id = meta.account_id.clone();
+        self.mailbox = meta.mailbox.clone();
+        self.thread_id = meta.thread_id.clone();
+        self.message_id_header = meta.message_id_header.clone();
+        self.subject = meta.subject.clone();
+        self.from = meta.from.clone();
+        self.to = meta.to.clone();
+        self.cc = meta.cc.clone();
+        self.date = meta.date;
+        self.flags = meta.flags;
+        self.size = meta.size;
+        self.snippet = meta.snippet.clone();
     }
 
     pub fn from_message_with_kind(seq: u64, kind: u32, message: &Message) -> Self {
@@ -107,6 +122,7 @@ pub struct ChangesPage {
     pub entries: Vec<ChangeEntry>,
     pub next_seq: u64,
     pub has_more: bool,
+    pub history_lost: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -132,6 +132,15 @@ impl SearchQuery {
         self.include_deleted = include;
         self
     }
+
+    pub fn wants_snippet(&self) -> bool {
+        self.text.is_some()
+            || self.subject.is_some()
+            || self.body.is_some()
+            || self.from.is_some()
+            || self.to.is_some()
+            || self.cc.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,9 +179,6 @@ pub struct Doc {
     pub account_id: String,
     pub mailbox: String,
     pub subject: String,
-    pub from: String,
-    pub to: String,
-    pub cc: String,
     pub from_addresses: Vec<tide_core::Address>,
     pub to_addresses: Vec<tide_core::Address>,
     pub cc_addresses: Vec<tide_core::Address>,
@@ -181,7 +187,7 @@ pub struct Doc {
     pub size: u64,
     pub date: i64,
     pub flags: u64,
-    pub body: String,
+    pub snippet: String,
 }
 
 impl From<&Message> for Doc {
@@ -191,9 +197,6 @@ impl From<&Message> for Doc {
             account_id: message.account_id.clone(),
             mailbox: message.mailbox.clone(),
             subject: message.subject.clone(),
-            from: format_addresses(&message.from),
-            to: format_addresses(&message.to),
-            cc: format_addresses(&message.cc),
             from_addresses: message.from.clone(),
             to_addresses: message.to.clone(),
             cc_addresses: message.cc.clone(),
@@ -202,7 +205,7 @@ impl From<&Message> for Doc {
             size: message.size,
             date: message.date,
             flags: message.flags,
-            body: message.body_text.clone(),
+            snippet: message.body_text.chars().take(160).collect(),
         }
     }
 }
@@ -236,7 +239,7 @@ impl Doc {
             size: self.size,
             date: self.date,
             flags: self.flags,
-            snippet: self.body.chars().take(160).collect(),
+            snippet: self.snippet.clone(),
         }
     }
 }
@@ -327,10 +330,10 @@ impl SearchIndex {
     }
 
     pub fn insert(&mut self, message: &Message) {
-        self.insert_doc(Doc::from(message));
+        self.insert_doc(Doc::from(message), &message.body_text);
     }
 
-    pub(crate) fn insert_doc(&mut self, doc: Doc) {
+    pub(crate) fn insert_doc(&mut self, doc: Doc, body: &str) {
         if let Some(previous) = self.by_id.remove(&doc.id) {
             if let Some(slot) = self.slots.get_mut(previous as usize) {
                 if !slot.deleted {
@@ -346,10 +349,10 @@ impl SearchIndex {
             Err(_) => return,
         };
         let subject_terms = tokenize_counts(&doc.subject);
-        let body_terms = tokenize_counts(&doc.body);
-        let from_terms = tokenize_counts(&doc.from);
-        let to_terms = tokenize_counts(&doc.to);
-        let cc_terms = tokenize_counts(&doc.cc);
+        let body_terms = tokenize_counts(body);
+        let from_terms = tokenize_counts(&format_addresses(&doc.from_addresses));
+        let to_terms = tokenize_counts(&format_addresses(&doc.to_addresses));
+        let cc_terms = tokenize_counts(&format_addresses(&doc.cc_addresses));
         let length = subject_terms
             .iter()
             .chain(body_terms.iter())
@@ -529,6 +532,38 @@ impl SearchIndex {
         } else {
             self.total_length as f64 / self.active_docs as f64
         };
+        if scored_terms.is_empty() && query.embedding.is_none() {
+            let mut matching = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| self.matches_query(slot, query))
+                .map(|(index, slot)| (index as u32, slot.doc.date))
+                .collect::<Vec<_>>();
+            let total = matching.len();
+            matching.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+            let limit = query.limit.clamp(1, MAX_LIMIT);
+            let hits = matching
+                .into_iter()
+                .skip(query.offset)
+                .take(limit)
+                .filter_map(|(doc_id, _)| {
+                    let slot = self.slots.get(doc_id as usize)?;
+                    Some(SearchHit {
+                        id: slot.doc.id.clone(),
+                        account_id: slot.doc.account_id.clone(),
+                        mailbox: slot.doc.mailbox.clone(),
+                        subject: slot.doc.subject.clone(),
+                        from: format_addresses(&slot.doc.from_addresses),
+                        date: slot.doc.date,
+                        flags: slot.doc.flags,
+                        score: 1000,
+                        snippet: String::new(),
+                    })
+                })
+                .collect();
+            return (hits, total);
+        }
         let scored_terms = scored_terms
             .iter()
             .map(|(source, term)| {
@@ -541,39 +576,8 @@ impl SearchIndex {
         let embedding_weight = query.embedding_weight as f64 / 1000.0;
         let score_one = |doc_id: u32| -> Option<(u32, u64, i64)> {
             let slot = self.slots.get(doc_id as usize)?;
-            if slot.deleted && !query.include_deleted {
+            if !self.matches_query(slot, query) {
                 return None;
-            }
-            if let Some(account) = &query.account_id {
-                if &slot.doc.account_id != account {
-                    return None;
-                }
-            }
-            if let Some(mailbox) = &query.mailbox {
-                if &slot.doc.mailbox != mailbox {
-                    return None;
-                }
-            }
-            if !query.include_deleted && slot.doc.flags & tide_core::flags::DELETED != 0 {
-                return None;
-            }
-            if query.flags_required != 0
-                && slot.doc.flags & query.flags_required != query.flags_required
-            {
-                return None;
-            }
-            if query.flags_excluded != 0 && slot.doc.flags & query.flags_excluded != 0 {
-                return None;
-            }
-            if let Some(from) = query.date_from {
-                if slot.doc.date < from {
-                    return None;
-                }
-            }
-            if let Some(to) = query.date_to {
-                if slot.doc.date > to {
-                    return None;
-                }
             }
             let document_embedding = if query_embedding.is_some() {
                 let embedding = self.embeddings.get(&slot.doc.id)?;
@@ -644,10 +648,6 @@ impl SearchIndex {
             scored.truncate(keep);
         }
         scored.sort_by(comparator);
-        let scored_terms_plain = scored_terms
-            .iter()
-            .map(|(source, term, _)| (*source, term.clone()))
-            .collect::<Vec<_>>();
         let hits = scored
             .into_iter()
             .skip(query.offset)
@@ -659,15 +659,53 @@ impl SearchIndex {
                     account_id: slot.doc.account_id.clone(),
                     mailbox: slot.doc.mailbox.clone(),
                     subject: slot.doc.subject.clone(),
-                    from: slot.doc.from.clone(),
+                    from: format_addresses(&slot.doc.from_addresses),
                     date: slot.doc.date,
                     flags: slot.doc.flags,
                     score,
-                    snippet: make_snippet(&slot.doc, &scored_terms_plain),
+                    snippet: String::new(),
                 })
             })
             .collect();
         (hits, total)
+    }
+
+    fn matches_query(&self, slot: &Slot, query: &SearchQuery) -> bool {
+        if slot.deleted && !query.include_deleted {
+            return false;
+        }
+        if let Some(account) = &query.account_id {
+            if &slot.doc.account_id != account {
+                return false;
+            }
+        }
+        if let Some(mailbox) = &query.mailbox {
+            if &slot.doc.mailbox != mailbox {
+                return false;
+            }
+        }
+        if !query.include_deleted && slot.doc.flags & tide_core::flags::DELETED != 0 {
+            return false;
+        }
+        if query.flags_required != 0
+            && slot.doc.flags & query.flags_required != query.flags_required
+        {
+            return false;
+        }
+        if query.flags_excluded != 0 && slot.doc.flags & query.flags_excluded != 0 {
+            return false;
+        }
+        if let Some(from) = query.date_from {
+            if slot.doc.date < from {
+                return false;
+            }
+        }
+        if let Some(to) = query.date_to {
+            if slot.doc.date > to {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -726,34 +764,41 @@ fn collect_docs(map: &Postings, term: &str, out: &mut HashSet<u32>) {
     }
 }
 
-fn make_snippet(doc: &Doc, terms: &[(TermSource, Arc<str>)]) -> String {
-    let lower_subject = doc.subject.to_lowercase();
-    let lower_body = doc.body.to_lowercase();
-    let needle = terms.iter().find_map(|(source, term)| match source {
-        TermSource::Subject => lower_subject
-            .contains(term.as_ref())
-            .then_some(term.as_ref()),
-        TermSource::Body | TermSource::Text => {
-            lower_body.contains(term.as_ref()).then_some(term.as_ref())
-        }
-        TermSource::From | TermSource::To | TermSource::Cc => None,
-    });
-    let Some(needle) = needle else {
-        return truncate_chars(&doc.body, 180);
+pub fn snippet_terms(query: &SearchQuery) -> Vec<String> {
+    let mut terms = Vec::new();
+    for value in [
+        query.text.as_deref(),
+        query.subject.as_deref(),
+        query.body.as_deref(),
+        query.from.as_deref(),
+        query.to.as_deref(),
+        query.cc.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        terms.extend(tokenize(value).into_iter().map(|term| term.to_string()));
+    }
+    terms
+}
+
+pub fn snippet_for_body(body: &str, terms: &[String]) -> String {
+    let lower = body.to_lowercase();
+    let Some(needle) = terms.iter().find(|term| lower.contains(term.as_str())) else {
+        return truncate_chars(body, 180);
     };
-    let lower = lower_body;
-    let Some(byte_pos) = lower.find(needle) else {
-        return truncate_chars(&doc.body, 180);
+    let Some(byte_pos) = lower.find(needle.as_str()) else {
+        return truncate_chars(body, 180);
     };
-    let chars_before = doc.body[..byte_pos].chars().count();
+    let chars_before = body[..byte_pos].chars().count();
     let start_chars = chars_before.saturating_sub(60);
-    let start = char_to_byte(&doc.body, start_chars);
-    let end = char_to_byte(&doc.body, start_chars + 180);
-    let mut snippet = doc.body[start..end].trim().to_string();
+    let start = char_to_byte(body, start_chars);
+    let end = char_to_byte(body, start_chars + 180);
+    let mut snippet = body[start..end].trim().to_string();
     if start > 0 {
         snippet.insert(0, '…');
     }
-    if end < doc.body.len() {
+    if end < body.len() {
         snippet.push('…');
     }
     snippet
@@ -1253,7 +1298,8 @@ impl ShardedIndex {
             self.shards[old_shard].write().delete(id);
             doc.account_id = account_id.to_string();
             doc.mailbox = mailbox.to_string();
-            self.shards[target].write().insert_doc(doc);
+            let body = doc.snippet.clone();
+            self.shards[target].write().insert_doc(doc, &body);
             self.locations.write().insert(id.to_string(), target);
             self.invalidate_shard(old_shard);
             self.invalidate_shard(target);

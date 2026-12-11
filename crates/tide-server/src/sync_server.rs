@@ -54,6 +54,11 @@ impl SyncBackend for StoreSyncBackend {
         include_bodies: bool,
     ) -> Result<SyncChanges, SyncError> {
         let page = self.db.sync_changes(account_id, cursor.seq, limit);
+        if page.history_lost {
+            return Err(SyncError::InvalidState(
+                "change history was truncated; resync from cursor 0".into(),
+            ));
+        }
         let changes = page
             .entries
             .iter()
