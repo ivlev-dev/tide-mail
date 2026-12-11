@@ -602,11 +602,13 @@ async fn route(
                     .data_path
                     .with_file_name(format!("replica-snapshot-{}", Uuid::new_v4()));
                 let _ = std::fs::remove_dir_all(&dir);
-                let status = app
-                    .db
-                    .replica_snapshot_to(&dir)
-                    .await
-                    .map_err(|error| ApiError::internal(error.to_string()))?;
+                let status = match app.db.replica_snapshot_to(&dir).await {
+                    Ok(status) => status,
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(ApiError::internal(error.to_string()));
+                    }
+                };
                 let result = send_file(
                     conn,
                     &dir.join("mail.tide"),

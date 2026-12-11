@@ -618,6 +618,11 @@ impl Config {
                     "replica.primary_url must start with http:// or https://".into(),
                 ));
             }
+            if self.replica.primary_url.starts_with("http://") && !self.replica.allow_http {
+                return Err(ConfigError::Invalid(
+                    "replica.allow_http must be true for http:// primary_url".into(),
+                ));
+            }
             if self.replica.auto_promote
                 && self.replica.fencing_path.is_none()
                 && self.server.fencing_path.is_none()

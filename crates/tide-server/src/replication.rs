@@ -107,6 +107,7 @@ pub fn run(config: &Config, options: StoreOptions) -> Result<Promoted, Replicati
         .clone()
         .unwrap_or_else(|| data_path.with_file_name("blobs"));
     let mut last_contact = Instant::now();
+    let mut synced = data_path.exists() && state_path.exists();
     loop {
         match tail_once(
             &client,
@@ -118,6 +119,7 @@ pub fn run(config: &Config, options: StoreOptions) -> Result<Promoted, Replicati
         ) {
             Ok(()) => {
                 last_contact = Instant::now();
+                synced = true;
             }
             Err(ReplicationError::Unauthorized) => {
                 eprintln!("replica: primary rejected the admin token");
@@ -127,7 +129,8 @@ pub fn run(config: &Config, options: StoreOptions) -> Result<Promoted, Replicati
                 eprintln!("replica: {error}");
             }
         }
-        if replica.auto_promote
+        if synced
+            && replica.auto_promote
             && last_contact.elapsed() >= Duration::from_secs(replica.promote_after_secs)
         {
             let fence_path = replica
