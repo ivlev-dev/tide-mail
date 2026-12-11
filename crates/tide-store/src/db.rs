@@ -1224,7 +1224,13 @@ impl Db {
         };
         let limit = limit.max(1) as usize;
         let start = entries.partition_point(|entry| entry.seq <= since_seq);
-        let end = (start + limit).min(entries.len());
+        let mut end = (start + limit).min(entries.len());
+        if end > start && end < entries.len() {
+            let last_seq = entries[end - 1].seq;
+            while end < entries.len() && entries[end].seq == last_seq {
+                end += 1;
+            }
+        }
         let selected = entries[start..end].to_vec();
         let next_seq = selected.last().map_or(since_seq, |entry| entry.seq);
         let has_more = end < entries.len();
@@ -1282,6 +1288,16 @@ impl Db {
         mailbox: &str,
     ) -> Result<Receipt, StoreError> {
         let _gate = self.gate.read().await;
+        let meta = self
+            .state()
+            .index
+            .get_meta(id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        if meta.account_id != account_id {
+            return Err(StoreError::Config(
+                "cross-account move is not supported".into(),
+            ));
+        }
         let location = self.location(id)?;
         let lane = self
             .state()
@@ -1997,7 +2013,14 @@ fn push_change_map(changes: &mut HashMap<String, Vec<ChangeEntry>>, entry: Chang
 fn trim_changes(entries: &mut Vec<ChangeEntry>) {
     if entries.len() > MAX_CHANGES_PER_ACCOUNT {
         let keep = MAX_CHANGES_PER_ACCOUNT / 2;
-        entries.drain(..entries.len() - keep);
+        let target = entries.len() - keep;
+        let mut cut = target;
+        while cut < entries.len() && entries[cut].seq == entries[cut - 1].seq {
+            cut += 1;
+        }
+        if cut < entries.len() {
+            entries.drain(..cut);
+        }
     }
 }
 
@@ -2334,6 +2357,56 @@ mod tests {
         let page = db.sync_changes("alice", 0, 10);
         assert_eq!(page.entries.len(), 2);
         assert_eq!(db.sync_cursor("alice").seq, 2);
+    }
+
+    #[test]
+    fn sync_changes_keep_batch_entries_together() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let messages = vec![
+            message("1", "alice", "First", "body"),
+            message("2", "alice", "Second", "body"),
+            message("3", "alice", "Third", "body"),
+        ];
+        db.append_messages_blocking(messages).unwrap();
+        let page = db.sync_changes("alice", 0, 1);
+        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.next_seq, 1);
+        assert!(!page.has_more);
+        let next = db.sync_changes("alice", page.next_seq, 1);
+        assert!(next.entries.is_empty());
+        assert_eq!(next.next_seq, page.next_seq);
+    }
+
+    #[test]
+    fn trim_changes_keeps_batch_boundaries() {
+        let mut entries = (0..=MAX_CHANGES_PER_ACCOUNT)
+            .map(|index| {
+                ChangeEntry::from_message(
+                    (index / 2) as u64,
+                    &message(&index.to_string(), "alice", "Subject", "body"),
+                )
+            })
+            .collect::<Vec<_>>();
+        trim_changes(&mut entries);
+        assert!(entries.len() <= MAX_CHANGES_PER_ACCOUNT);
+        assert_eq!(entries[0].seq, entries[1].seq);
+        assert_ne!(entries[1].seq, entries[2].seq);
+    }
+
+    #[test]
+    fn rejects_cross_account_move() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Hello", "world"))
+            .unwrap();
+        let error =
+            futures::executor::block_on(db.move_message("1", "bob", "Archive")).unwrap_err();
+        assert!(error.to_string().contains("cross-account"));
+        assert_eq!(db.get_message("1").unwrap().unwrap().account_id, "alice");
+        assert_eq!(db.get_message("1").unwrap().unwrap().mailbox, "INBOX");
     }
 
     #[test]
