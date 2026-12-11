@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use silent_protocol::SilentProto;
 use tide_proto::{
-    BlobRequest, Cursor, ErrorResponse, Frame, SyncAck, SyncAuth, SyncAuthOk, SyncHello,
-    SyncHelloOk, SyncPing, SyncPong, SyncPull, SyncPush, SyncWatch, capability, error_code,
-    frame::kind, sync::SyncError as SyncErrorPayload,
+    BlobRequest, Cursor, ErrorResponse, Frame, SyncAck, SyncAuth, SyncAuthOk, SyncChanges,
+    SyncEvent, SyncHello, SyncHelloOk, SyncPing, SyncPong, SyncPull, SyncPush, SyncWatch,
+    capability, error_code, frame::kind, sync::SyncError as SyncErrorPayload,
 };
 
 use crate::SyncError;
@@ -12,12 +13,16 @@ use crate::backend::{SyncAuth as AuthProvider, SyncBackend};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+pub const REQUIRED_CAPABILITIES: u64 = capability::PUSH | capability::WATCH | capability::BLOBS;
+
+const MAX_WATCH_TIMEOUT_MS: u32 = 30_000;
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerState {
     AwaitHello,
     AwaitAuth,
     Ready,
-    Closed,
 }
 
 pub struct ServerSession {
@@ -27,6 +32,7 @@ pub struct ServerSession {
     state: ServerState,
     account_id: Option<String>,
     cursor: Cursor,
+    acked_cursor: Cursor,
 }
 
 impl ServerSession {
@@ -42,6 +48,7 @@ impl ServerSession {
             state: ServerState::AwaitHello,
             account_id: None,
             cursor: Cursor::default(),
+            acked_cursor: Cursor::default(),
         }
     }
 
@@ -50,7 +57,6 @@ impl ServerSession {
             ServerState::AwaitHello => "await_hello",
             ServerState::AwaitAuth => "await_auth",
             ServerState::Ready => "ready",
-            ServerState::Closed => "closed",
         }
     }
 
@@ -58,24 +64,30 @@ impl ServerSession {
         self.account_id.as_deref()
     }
 
+    pub fn acked_cursor(&self) -> Cursor {
+        self.acked_cursor
+    }
+
     pub fn handle(&mut self, frame: Frame) -> Vec<Frame> {
         match self.handle_inner(frame) {
             Ok(frames) => frames,
             Err(error) => {
-                let (code, message) = match &error {
-                    SyncError::Unauthorized(_) => (error_code::UNAUTHORIZED, error.to_string()),
-                    SyncError::InvalidState(_) => (error_code::CONFLICT, error.to_string()),
-                    SyncError::Backend(_) => (error_code::UNAVAILABLE, error.to_string()),
-                    _ => (error_code::BAD_REQUEST, error.to_string()),
+                let (code, retryable) = match &error {
+                    SyncError::Unauthorized(_) => (error_code::UNAUTHORIZED, false),
+                    SyncError::InvalidState(_) => (error_code::CONFLICT, false),
+                    SyncError::Backend(_) => (error_code::UNAVAILABLE, is_retryable(&error)),
+                    _ => (error_code::BAD_REQUEST, false),
                 };
-                vec![error_frame(code, message)]
+                vec![error_frame_retryable(code, error.to_string(), retryable)]
             }
         }
     }
 
     fn handle_inner(&mut self, frame: Frame) -> Result<Vec<Frame>, SyncError> {
-        if self.state == ServerState::Closed {
-            return Err(SyncError::InvalidState("session is closed".into()));
+        if frame.kind == kind::PING {
+            let ping = SyncPing::decode(&frame.payload)?;
+            let pong = SyncPong { nonce: ping.nonce };
+            return Ok(vec![Frame::new(kind::PONG, pong.encode()?)]);
         }
         match self.state {
             ServerState::AwaitHello => {
@@ -88,6 +100,11 @@ impl ServerSession {
                         "unsupported protocol version {}",
                         hello.protocol_version
                     )));
+                }
+                if hello.capabilities & REQUIRED_CAPABILITIES != REQUIRED_CAPABILITIES {
+                    return Err(SyncError::InvalidState(
+                        "missing required capabilities".into(),
+                    ));
                 }
                 self.state = ServerState::AwaitAuth;
                 let reply = SyncHelloOk {
@@ -111,6 +128,7 @@ impl ServerSession {
                     .map_err(SyncError::Unauthorized)?;
                 self.account_id = Some(auth.account_id.clone());
                 self.cursor = self.backend.cursor(&auth.account_id)?;
+                self.acked_cursor = self.cursor;
                 self.state = ServerState::Ready;
                 let reply = SyncAuthOk {
                     account_id: auth.account_id,
@@ -119,7 +137,6 @@ impl ServerSession {
                 Ok(vec![Frame::new(kind::AUTH_OK, reply.encode()?)])
             }
             ServerState::Ready => self.handle_ready(frame),
-            ServerState::Closed => unreachable!(),
         }
     }
 
@@ -136,7 +153,7 @@ impl ServerSession {
                 }
                 let changes = self.backend.pull(
                     &account_id,
-                    request.cursor,
+                    self.resolve_cursor(request.cursor),
                     request.limit.clamp(1, 500),
                     request.mailbox.as_deref(),
                     request.include_deleted,
@@ -161,28 +178,25 @@ impl ServerSession {
                 if ack.account_id != account_id {
                     return Err(SyncError::Unauthorized("account mismatch".into()));
                 }
+                if ack.cursor.seq > self.acked_cursor.seq {
+                    self.acked_cursor = ack.cursor;
+                }
                 if ack.cursor.seq > self.cursor.seq {
                     self.cursor = ack.cursor;
                 }
-                Ok(Vec::new())
+                let confirmation = SyncChanges {
+                    next_cursor: self.cursor,
+                    changes: Vec::new(),
+                    has_more: false,
+                };
+                Ok(vec![Frame::new(kind::CHANGES, confirmation.encode()?)])
             }
             kind::WATCH => {
                 let request = SyncWatch::decode(&frame.payload)?;
                 if request.account_id != account_id {
                     return Err(SyncError::Unauthorized("account mismatch".into()));
                 }
-                let changes =
-                    self.backend
-                        .pull(&account_id, request.cursor, 1, None, false, false)?;
-                if let Some(change) = changes.changes.first() {
-                    let event = tide_proto::SyncEvent {
-                        cursor: changes.next_cursor,
-                        change: change.clone(),
-                    };
-                    Ok(vec![Frame::new(kind::EVENT, event.encode()?)])
-                } else {
-                    Ok(vec![Frame::new(kind::CHANGES, changes.encode()?)])
-                }
+                self.watch(&account_id, request)
             }
             kind::BLOB_REQUEST => {
                 let request = BlobRequest::decode(&frame.payload)?;
@@ -206,14 +220,79 @@ impl ServerSession {
             _ => Err(SyncError::UnknownFrame(frame.kind)),
         }
     }
+
+    fn watch(&mut self, account_id: &str, request: SyncWatch) -> Result<Vec<Frame>, SyncError> {
+        let timeout_ms = request.timeout_ms.min(MAX_WATCH_TIMEOUT_MS);
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let mut cursor = self.resolve_cursor(request.cursor);
+        loop {
+            let changes = self
+                .backend
+                .pull(account_id, cursor, 1, None, true, false)?;
+            self.cursor = changes.next_cursor;
+            if let Some(change) = changes.changes.first() {
+                let event = SyncEvent {
+                    cursor: changes.next_cursor,
+                    change: change.clone(),
+                };
+                return Ok(vec![Frame::new(kind::EVENT, event.encode()?)]);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(vec![Frame::new(kind::CHANGES, changes.encode()?)]);
+            }
+            cursor = changes.next_cursor;
+            std::thread::sleep((deadline - now).min(WATCH_POLL_INTERVAL));
+        }
+    }
+
+    fn resolve_cursor(&self, requested: Cursor) -> Cursor {
+        if requested == Cursor::default() && self.acked_cursor != Cursor::default() {
+            self.acked_cursor
+        } else {
+            requested
+        }
+    }
+}
+
+pub fn is_retryable(error: &SyncError) -> bool {
+    match error {
+        SyncError::Backend(message) => is_retryable_backend(message),
+        _ => false,
+    }
+}
+
+fn is_retryable_backend(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "unavailable",
+        "temporar",
+        "timeout",
+        "timed out",
+        "try again",
+        "retry",
+        "busy",
+        "would block",
+        "input/output",
+        "io error",
+        "connection",
+        "eof",
+        "resource",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 pub fn error_frame(code: u32, message: impl Into<String>) -> Frame {
+    error_frame_retryable(code, message, false)
+}
+
+pub fn error_frame_retryable(code: u32, message: impl Into<String>, retryable: bool) -> Frame {
     let payload = SyncErrorPayload {
         error: ErrorResponse {
             code,
             message: message.into(),
-            retryable: false,
+            retryable,
         },
     };
     match payload.encode() {

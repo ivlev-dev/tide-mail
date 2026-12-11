@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 use silent_protocol::SilentProto;
@@ -9,6 +10,9 @@ use tide_proto::{
 };
 
 use crate::SyncError;
+
+const DEFAULT_TXN_TTL_SECS: i64 = 3600;
+const DEFAULT_TXN_LIMIT: usize = 4096;
 
 pub trait SyncBackend: Send + Sync {
     fn cursor(&self, account_id: &str) -> Result<Cursor, SyncError>;
@@ -58,16 +62,34 @@ impl SyncAuth for AllowAllAuth {
     }
 }
 
+struct CachedTxn {
+    created_at: i64,
+    result: SyncPushResult,
+}
+
 #[derive(Default)]
 struct Inner {
     changes: HashMap<String, Vec<SyncChange>>,
-    txns: HashMap<String, SyncPushResult>,
+    txns: HashMap<String, CachedTxn>,
     blobs: HashMap<String, Vec<u8>>,
+    raws: HashMap<String, Vec<u8>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InMemoryBackend {
     inner: Arc<RwLock<Inner>>,
+    txn_ttl_secs: i64,
+    txn_limit: usize,
+}
+
+impl Default for InMemoryBackend {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Inner::default())),
+            txn_ttl_secs: DEFAULT_TXN_TTL_SECS,
+            txn_limit: DEFAULT_TXN_LIMIT,
+        }
+    }
 }
 
 impl InMemoryBackend {
@@ -75,21 +97,56 @@ impl InMemoryBackend {
         Self::default()
     }
 
+    pub fn with_txn_policy(mut self, ttl_secs: i64, limit: usize) -> Self {
+        self.txn_ttl_secs = ttl_secs;
+        self.txn_limit = limit.max(1);
+        self
+    }
+
     pub fn seed_message(&self, account_id: &str, meta: MessageMeta) -> Result<Cursor, SyncError> {
+        self.seed_message_with_raw(account_id, meta, Vec::new())
+    }
+
+    pub fn seed_message_with_raw(
+        &self,
+        account_id: &str,
+        mut meta: MessageMeta,
+        raw: Vec<u8>,
+    ) -> Result<Cursor, SyncError> {
+        if meta.account_id.is_empty() {
+            meta.account_id = account_id.to_string();
+        }
+        if meta.account_id != account_id {
+            return Err(SyncError::Unauthorized("account mismatch".into()));
+        }
         let mut inner = self.inner.write();
-        let changes = inner.changes.entry(account_id.to_string()).or_default();
-        let seq = changes.last().map_or(1, |change| change.seq + 1);
-        changes.push(SyncChange {
-            kind: change_kind::UPSERT,
-            message_id: meta.id.clone(),
-            seq,
-            meta: Some(meta),
-            flags: None,
-            mailbox: None,
-            deleted: false,
-            payload: Vec::new(),
-        });
+        let message_id = meta.id.clone();
+        let seq = {
+            let changes = inner.changes.entry(account_id.to_string()).or_default();
+            let seq = changes.last().map_or(1, |change| change.seq + 1);
+            changes.push(SyncChange {
+                kind: change_kind::UPSERT,
+                message_id: message_id.clone(),
+                seq,
+                meta: Some(meta),
+                flags: None,
+                mailbox: None,
+                deleted: false,
+                payload: Vec::new(),
+            });
+            seq
+        };
+        if !raw.is_empty() {
+            inner.raws.insert(raw_key(account_id, &message_id), raw);
+        }
         Ok(Cursor { lane: 1, seq })
+    }
+
+    pub fn store_raw(&self, account_id: &str, message_id: &str, raw: Vec<u8>) {
+        self.inner
+            .write()
+            .raws
+            .insert(raw_key(account_id, message_id), raw);
     }
 
     pub fn store_blob(
@@ -112,6 +169,10 @@ impl InMemoryBackend {
             .map_or(0, |change| change.seq);
         Cursor { lane: 1, seq }
     }
+
+    pub fn txn_cache_len(&self) -> usize {
+        self.inner.read().txns.len()
+    }
 }
 
 impl SyncBackend for InMemoryBackend {
@@ -126,7 +187,7 @@ impl SyncBackend for InMemoryBackend {
         limit: u32,
         mailbox: Option<&str>,
         include_deleted: bool,
-        _include_bodies: bool,
+        include_bodies: bool,
     ) -> Result<SyncChanges, SyncError> {
         let inner = self.inner.read();
         let changes = inner.changes.get(account_id);
@@ -155,7 +216,17 @@ impl SyncBackend for InMemoryBackend {
                         continue;
                     }
                 }
-                selected.push(change.clone());
+                let mut change = change.clone();
+                if include_bodies
+                    && change.kind == change_kind::UPSERT
+                    && !change.deleted
+                    && change.payload.is_empty()
+                {
+                    if let Some(raw) = inner.raws.get(&raw_key(account_id, &change.message_id)) {
+                        change.payload = raw.clone();
+                    }
+                }
+                selected.push(change);
             }
         }
         Ok(SyncChanges {
@@ -172,15 +243,20 @@ impl SyncBackend for InMemoryBackend {
         operations: Vec<SyncOperation>,
     ) -> Result<SyncPushResult, SyncError> {
         let key = format!("{account_id}/{txn_id}");
+        let now = now_secs();
         let mut inner = self.inner.write();
-        if let Some(result) = inner.txns.get(&key) {
-            return Ok(result.clone());
+        if let Some(cached) = inner.txns.get(&key) {
+            if now.saturating_sub(cached.created_at) < self.txn_ttl_secs {
+                return Ok(cached.result.clone());
+            }
+            inner.txns.remove(&key);
         }
         let mut changes = inner.changes.remove(account_id).unwrap_or_default();
         let mut rejected = Vec::new();
         let mut applied = 0u32;
         for operation in operations {
             let seq = changes.last().map_or(1, |change| change.seq + 1);
+            let mut raw: Option<Vec<u8>> = None;
             let mut change = match operation.kind {
                 op_kind::PUT_MESSAGE => {
                     let meta = match PutMessagePayload::decode(&operation.payload) {
@@ -198,6 +274,7 @@ impl SyncBackend for InMemoryBackend {
                             ) {
                                 Ok(mut message) => {
                                     message.flags = payload.flags;
+                                    raw = Some(payload.raw);
                                     Some(meta_from_message(&message))
                                 }
                                 Err(error) => {
@@ -219,7 +296,15 @@ impl SyncBackend for InMemoryBackend {
                             continue;
                         }
                         Err(_) => match MessageMeta::decode(&operation.payload) {
-                            Ok(meta) => Some(meta),
+                            Ok(meta) if meta.account_id == account_id => Some(meta),
+                            Ok(_) => {
+                                rejected.push(SyncReject {
+                                    message_id: operation.message_id,
+                                    code: 403,
+                                    message: "account mismatch".into(),
+                                });
+                                continue;
+                            }
                             Err(error) => {
                                 rejected.push(SyncReject {
                                     message_id: operation.message_id,
@@ -245,35 +330,63 @@ impl SyncBackend for InMemoryBackend {
                     }
                 }
                 op_kind::FLAGS => {
-                    let meta = find_meta(&changes, &operation.message_id).cloned();
+                    let Some(existing) = find_live_meta(&changes, &operation.message_id) else {
+                        rejected.push(SyncReject {
+                            message_id: operation.message_id,
+                            code: 404,
+                            message: "message not found".into(),
+                        });
+                        continue;
+                    };
+                    let mut meta = existing.clone();
+                    meta.flags = operation.flags;
                     SyncChange {
                         kind: change_kind::FLAGS,
                         message_id: operation.message_id,
                         seq,
-                        meta,
+                        meta: Some(meta),
                         flags: Some(operation.flags),
                         mailbox: None,
                         deleted: false,
                         payload: Vec::new(),
                     }
                 }
-                op_kind::DELETE => SyncChange {
-                    kind: change_kind::DELETE,
-                    message_id: operation.message_id,
-                    seq,
-                    meta: None,
-                    flags: None,
-                    mailbox: None,
-                    deleted: true,
-                    payload: Vec::new(),
-                },
+                op_kind::DELETE => {
+                    if find_live_meta(&changes, &operation.message_id).is_none() {
+                        rejected.push(SyncReject {
+                            message_id: operation.message_id,
+                            code: 404,
+                            message: "message not found".into(),
+                        });
+                        continue;
+                    }
+                    SyncChange {
+                        kind: change_kind::DELETE,
+                        message_id: operation.message_id,
+                        seq,
+                        meta: None,
+                        flags: None,
+                        mailbox: None,
+                        deleted: true,
+                        payload: Vec::new(),
+                    }
+                }
                 op_kind::MOVE => {
-                    let meta = find_meta(&changes, &operation.message_id).cloned();
+                    let Some(existing) = find_live_meta(&changes, &operation.message_id) else {
+                        rejected.push(SyncReject {
+                            message_id: operation.message_id,
+                            code: 404,
+                            message: "message not found".into(),
+                        });
+                        continue;
+                    };
+                    let mut meta = existing.clone();
+                    meta.mailbox = operation.mailbox.clone();
                     SyncChange {
                         kind: change_kind::MOVE,
                         message_id: operation.message_id,
                         seq,
-                        meta,
+                        meta: Some(meta),
                         flags: None,
                         mailbox: Some(operation.mailbox),
                         deleted: false,
@@ -296,6 +409,14 @@ impl SyncBackend for InMemoryBackend {
                     }
                 }
             }
+            if let Some(raw) = raw.filter(|raw| !raw.is_empty()) {
+                inner
+                    .raws
+                    .insert(raw_key(account_id, &change.message_id), raw);
+            }
+            if change.kind == change_kind::DELETE {
+                inner.raws.remove(&raw_key(account_id, &change.message_id));
+            }
             changes.push(change);
             applied += 1;
         }
@@ -310,7 +431,14 @@ impl SyncBackend for InMemoryBackend {
             rejected,
             cursor,
         };
-        inner.txns.insert(key, result.clone());
+        prune_txns(&mut inner, now, self.txn_ttl_secs, self.txn_limit);
+        inner.txns.insert(
+            key,
+            CachedTxn {
+                created_at: now,
+                result: result.clone(),
+            },
+        );
         Ok(result)
     }
 
@@ -333,7 +461,9 @@ impl SyncBackend for InMemoryBackend {
         if start > data.len() {
             return Err(SyncError::Backend("offset out of range".into()));
         }
-        let end = start.saturating_add(length as usize).min(data.len());
+        let requested =
+            usize::try_from(length).map_err(|_| SyncError::Backend("length overflow".into()))?;
+        let end = start.saturating_add(requested).min(data.len());
         Ok(BlobChunk {
             message_id: message_id.to_string(),
             attachment_id: attachment_id.to_string(),
@@ -342,6 +472,36 @@ impl SyncBackend for InMemoryBackend {
             eof: end == data.len(),
         })
     }
+}
+
+fn raw_key(account_id: &str, message_id: &str) -> String {
+    format!("{account_id}/{message_id}")
+}
+
+fn prune_txns(inner: &mut Inner, now: i64, ttl_secs: i64, limit: usize) {
+    inner
+        .txns
+        .retain(|_, cached| now.saturating_sub(cached.created_at) < ttl_secs);
+    while inner.txns.len() >= limit {
+        let oldest = inner
+            .txns
+            .iter()
+            .min_by_key(|(_, cached)| cached.created_at)
+            .map(|(key, _)| key.clone());
+        match oldest {
+            Some(key) => {
+                inner.txns.remove(&key);
+            }
+            None => break,
+        }
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn meta_from_message(message: &tide_core::Message) -> MessageMeta {
@@ -383,10 +543,17 @@ fn meta_from_message(message: &tide_core::Message) -> MessageMeta {
     }
 }
 
-fn find_meta<'a>(changes: &'a [SyncChange], message_id: &str) -> Option<&'a MessageMeta> {
-    changes
-        .iter()
-        .rev()
-        .find(|change| change.message_id == message_id)
-        .and_then(|change| change.meta.as_ref())
+fn find_live_meta<'a>(changes: &'a [SyncChange], message_id: &str) -> Option<&'a MessageMeta> {
+    for change in changes.iter().rev() {
+        if change.message_id != message_id {
+            continue;
+        }
+        if change.deleted || change.kind == change_kind::DELETE {
+            return None;
+        }
+        if let Some(meta) = change.meta.as_ref() {
+            return Some(meta);
+        }
+    }
+    None
 }
