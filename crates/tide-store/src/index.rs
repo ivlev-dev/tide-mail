@@ -1,3 +1,4 @@
+use hnsw_rs::prelude::{DistL2, Hnsw};
 use parking_lot::RwLock;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -13,6 +14,10 @@ use unicode_segmentation::UnicodeSegmentation;
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
 const POSTING_SHARDS: usize = 16;
+#[cfg(not(test))]
+const ANN_THRESHOLD: usize = 10_000;
+#[cfg(test)]
+const ANN_THRESHOLD: usize = 1_000;
 const SUBJECT_WEIGHT: f64 = 2.5;
 const BODY_WEIGHT: f64 = 1.0;
 const FROM_WEIGHT: f64 = 1.5;
@@ -385,7 +390,10 @@ pub struct AccountCounters {
     pub mailboxes: HashMap<String, (u64, u64)>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+type Ann = Arc<Hnsw<'static, f32, DistL2>>;
+type AnnIndex = Arc<RwLock<Option<Ann>>>;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SearchIndex {
     slots: Vec<Slot>,
     by_id: ahash::AHashMap<String, u32>,
@@ -399,8 +407,21 @@ pub struct SearchIndex {
     embeddings: ahash::AHashMap<String, Vec<f32>>,
     #[serde(default)]
     accounts: ahash::AHashMap<String, AccountCounters>,
+    #[serde(skip)]
+    ann: AnnIndex,
     total_length: u64,
     active_docs: u64,
+}
+
+impl std::fmt::Debug for SearchIndex {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SearchIndex")
+            .field("slots", &self.slots.len())
+            .field("active_docs", &self.active_docs)
+            .field("embeddings", &self.embeddings.len())
+            .finish()
+    }
 }
 
 impl SearchIndex {
@@ -436,6 +457,7 @@ impl SearchIndex {
             }
         }
         self.embeddings.remove(&doc.id);
+        self.invalidate_ann();
         let doc_id = match u32::try_from(self.slots.len()) {
             Ok(value) => value,
             Err(_) => return,
@@ -474,6 +496,7 @@ impl SearchIndex {
 
     pub fn delete(&mut self, id: &str) {
         self.embeddings.remove(id);
+        self.invalidate_ann();
         if let Some(doc_id) = self.by_id.remove(id) {
             if let Some(slot) = self.slots.get_mut(doc_id as usize) {
                 if !slot.deleted {
@@ -522,6 +545,7 @@ impl SearchIndex {
         for shard in &mut self.cc_terms.shards {
             remap_postings(shard, &mapping);
         }
+        self.invalidate_ann();
     }
 
     pub fn update_flags(&mut self, id: &str, flags: u64) {
@@ -541,7 +565,54 @@ impl SearchIndex {
         if self.by_id.contains_key(id) {
             self.embeddings
                 .insert(id.to_string(), normalize_embedding(&embedding));
+            self.invalidate_ann();
         }
+    }
+
+    fn invalidate_ann(&self) {
+        *self.ann.write() = None;
+    }
+
+    fn ann_candidates(&self, query: &SearchQuery) -> Option<Vec<u32>> {
+        let embedding = query.embedding.as_deref().map(decode_embedding)?;
+        let ann = self.ann()?;
+        let wanted = query
+            .offset
+            .saturating_add(query.limit.clamp(1, MAX_LIMIT))
+            .saturating_mul(4)
+            .max(32)
+            .min(self.embeddings.len());
+        let neighbours = ann.search(&embedding, wanted, wanted.saturating_mul(2).max(64));
+        let mut seen = HashSet::new();
+        let mut ids = Vec::with_capacity(neighbours.len());
+        for neighbour in neighbours {
+            if seen.insert(neighbour.d_id) {
+                ids.push(neighbour.d_id as u32);
+            }
+        }
+        Some(ids)
+    }
+
+    fn ann(&self) -> Option<Ann> {
+        if self.embeddings.len() < ANN_THRESHOLD {
+            return None;
+        }
+        if let Some(ann) = self.ann.read().as_ref() {
+            return Some(Arc::clone(ann));
+        }
+        let ann = Hnsw::new(64, self.embeddings.len().max(64), 16, 200, DistL2);
+        let mut items = self
+            .embeddings
+            .iter()
+            .filter_map(|(id, embedding)| self.by_id.get(id).map(|doc_id| (*doc_id, embedding)))
+            .collect::<Vec<_>>();
+        items.sort_by_key(|(doc_id, _)| *doc_id);
+        for (doc_id, embedding) in items {
+            ann.insert((embedding.as_slice(), doc_id as usize));
+        }
+        let ann = Arc::new(ann);
+        *self.ann.write() = Some(Arc::clone(&ann));
+        Some(ann)
     }
 
     pub fn embedding(&self, id: &str) -> Option<&[f32]> {
@@ -650,7 +721,7 @@ impl SearchIndex {
             }
         }
 
-        let candidates: Vec<u32> = if constraints.is_empty() {
+        let mut candidates: Vec<u32> = if constraints.is_empty() {
             self.slots
                 .iter()
                 .enumerate()
@@ -671,6 +742,11 @@ impl SearchIndex {
             }
             smallest.into_iter().collect()
         };
+        if query.embedding.is_some() && constraints.is_empty() {
+            if let Some(ann_candidates) = self.ann_candidates(query) {
+                candidates = ann_candidates;
+            }
+        }
 
         let avgdl = if self.active_docs == 0 {
             1.0
@@ -764,7 +840,11 @@ impl SearchIndex {
             {
                 score += cosine_similarity(query_embedding, document_embedding) * embedding_weight;
             }
-            Some((doc_id, (score * 1000.0).round() as u64, slot.doc.date))
+            Some((
+                doc_id,
+                (score * 1_000_000_000.0).round() as u64,
+                slot.doc.date,
+            ))
         };
         let mut scored: Vec<(u32, u64, i64)> = if candidates.len() >= 4096 {
             candidates
@@ -1849,6 +1929,25 @@ mod tests {
         assert_eq!(hits.len(), 50);
         assert!(index.get("3999").is_some());
         assert!(index.get("0").is_none());
+    }
+
+    #[test]
+    fn ann_finds_nearest_above_threshold() {
+        let target = ANN_THRESHOLD + 49;
+        let mut index = SearchIndex::new();
+        for id in 0..(ANN_THRESHOLD + 50) {
+            index.insert(&message(&id.to_string(), "a", "invoice", "body"));
+            let angle = id as f32 * 0.017;
+            index.set_embedding(&id.to_string(), vec![angle.sin(), angle.cos()]);
+        }
+        let angle = target as f32 * 0.017;
+        let query = SearchQuery::new()
+            .account("a")
+            .similarity(&[angle.sin(), angle.cos()])
+            .limit(1);
+        let hits = index.search(&query);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, target.to_string());
     }
 
     #[test]

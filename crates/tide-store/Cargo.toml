@@ -22,6 +22,7 @@ dashmap.workspace = true
 crossbeam-channel.workspace = true
 futures.workspace = true
 futures-channel.workspace = true
+hnsw_rs = "0.3.5"
 io-uring.workspace = true
 libc.workspace = true
 memmap2.workspace = true
