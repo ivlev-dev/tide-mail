@@ -138,6 +138,23 @@ pub struct SearchResponse {
     pub took_micros: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Default, SilentProto)]
+pub struct SimilarRequest {
+    pub account_id: String,
+    pub embedding: Vec<f32>,
+    pub mailbox: Option<String>,
+    pub include_deleted: bool,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, SilentProto)]
+pub struct SetEmbeddingRequest {
+    pub account_id: String,
+    pub message_id: String,
+    pub embedding: Vec<f32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
 pub struct MailboxListRequest {
     pub account_id: String,

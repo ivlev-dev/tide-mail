@@ -29,6 +29,8 @@ pub struct SearchQuery {
     pub to: Option<String>,
     pub cc: Option<String>,
     pub text: Option<String>,
+    pub embedding: Option<Vec<u8>>,
+    pub embedding_weight: u64,
     pub flags_required: u64,
     pub flags_excluded: u64,
     pub date_from: Option<i64>,
@@ -78,6 +80,16 @@ impl SearchQuery {
 
     pub fn cc(mut self, text: impl Into<String>) -> Self {
         self.cc = Some(text.into());
+        self
+    }
+
+    pub fn similarity(mut self, embedding: &[f32]) -> Self {
+        let mut bytes = Vec::with_capacity(embedding.len() * 4);
+        for value in embedding {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.embedding = Some(bytes);
+        self.embedding_weight = 1000;
         self
     }
 
@@ -295,6 +307,8 @@ pub struct SearchIndex {
     to_terms: Postings,
     #[serde(default)]
     cc_terms: Postings,
+    #[serde(default)]
+    embeddings: ahash::AHashMap<String, Vec<f32>>,
     total_length: u64,
     active_docs: u64,
 }
@@ -326,6 +340,7 @@ impl SearchIndex {
                 }
             }
         }
+        self.embeddings.remove(&doc.id);
         let doc_id = match u32::try_from(self.slots.len()) {
             Ok(value) => value,
             Err(_) => return,
@@ -361,6 +376,7 @@ impl SearchIndex {
     }
 
     pub fn delete(&mut self, id: &str) {
+        self.embeddings.remove(id);
         if let Some(doc_id) = self.by_id.remove(id) {
             if let Some(slot) = self.slots.get_mut(doc_id as usize) {
                 if !slot.deleted {
@@ -377,6 +393,12 @@ impl SearchIndex {
             if let Some(slot) = self.slots.get_mut(*doc_id as usize) {
                 slot.doc.flags = flags;
             }
+        }
+    }
+
+    pub fn set_embedding(&mut self, id: &str, embedding: Vec<f32>) {
+        if self.by_id.contains_key(id) {
+            self.embeddings.insert(id.to_string(), embedding);
         }
     }
 
@@ -511,6 +533,8 @@ impl SearchIndex {
                 (*source, term.clone(), idf)
             })
             .collect::<Vec<_>>();
+        let query_embedding = query.embedding.as_deref().map(decode_embedding);
+        let embedding_weight = query.embedding_weight as f64 / 1000.0;
         let score_one = |doc_id: u32| -> Option<(u32, u64, i64)> {
             let slot = self.slots.get(doc_id as usize)?;
             if slot.deleted && !query.include_deleted {
@@ -547,8 +571,14 @@ impl SearchIndex {
                     return None;
                 }
             }
-            let score = if scored_terms.is_empty() {
-                1.0
+            let document_embedding = if query_embedding.is_some() {
+                let embedding = self.embeddings.get(&slot.doc.id)?;
+                Some(embedding.as_slice())
+            } else {
+                None
+            };
+            let mut score = if scored_terms.is_empty() {
+                if query_embedding.is_some() { 0.0 } else { 1.0 }
             } else {
                 let mut value = 0.0;
                 for (source, term, idf) in &scored_terms {
@@ -576,6 +606,11 @@ impl SearchIndex {
                 }
                 value
             };
+            if let (Some(query_embedding), Some(document_embedding)) =
+                (&query_embedding, document_embedding)
+            {
+                score += cosine_similarity(query_embedding, document_embedding) * embedding_weight;
+            }
             Some((doc_id, (score * 1000.0).round() as u64, slot.doc.date))
         };
         let mut scored: Vec<(u32, u64, i64)> = if candidates.len() >= 4096 {
@@ -734,6 +769,28 @@ fn char_to_byte(value: &str, char_index: usize) -> usize {
         .nth(char_index)
         .map(|(index, _)| index)
         .unwrap_or(value.len())
+}
+
+fn decode_embedding(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
+    let mut dot = 0.0;
+    let mut left_norm = 0.0;
+    let mut right_norm = 0.0;
+    for (left, right) in left.iter().zip(right) {
+        dot += f64::from(*left) * f64::from(*right);
+        left_norm += f64::from(*left) * f64::from(*left);
+        right_norm += f64::from(*right) * f64::from(*right);
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        return 0.0;
+    }
+    dot / (left_norm.sqrt() * right_norm.sqrt())
 }
 
 fn tokenize(value: &str) -> Vec<Arc<str>> {
@@ -1163,6 +1220,13 @@ impl ShardedIndex {
         }
     }
 
+    pub fn set_embedding(&self, id: &str, embedding: Vec<f32>) {
+        if let Some(shard) = self.find_shard(id) {
+            self.shards[shard].write().set_embedding(id, embedding);
+            self.invalidate_shard(shard);
+        }
+    }
+
     pub fn move_message(&self, id: &str, account_id: &str, mailbox: &str) {
         let Some(old_shard) = self.find_shard(id) else {
             return;
@@ -1538,5 +1602,17 @@ mod tests {
         let (hits, total) = index.search_page(&SearchQuery::new().text("invoice").limit(1));
         assert_eq!(hits.len(), 1);
         assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn finds_similar_by_embedding() {
+        let mut index = SearchIndex::new();
+        index.insert(&message("1", "a", "first", "body"));
+        index.insert(&message("2", "a", "second", "body"));
+        index.set_embedding("1", vec![1.0, 0.0]);
+        index.set_embedding("2", vec![0.0, 1.0]);
+        let hits = index.search(&SearchQuery::new().account("a").similarity(&[1.0, 0.0]));
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, "1");
     }
 }

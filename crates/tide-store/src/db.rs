@@ -148,7 +148,7 @@ struct Snapshot {
     lanes: Vec<LanePosition>,
 }
 
-const SNAPSHOT_VERSION: u32 = 5;
+const SNAPSHOT_VERSION: u32 = 6;
 const SNAPSHOT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -343,6 +343,11 @@ struct SnapshotMarker {
 struct MovePayload {
     account_id: String,
     mailbox: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct EmbeddingRecord {
+    values: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -1364,6 +1369,26 @@ impl Db {
         .await
     }
 
+    pub async fn set_embedding(&self, id: &str, values: Vec<f32>) -> Result<Receipt, StoreError> {
+        let _gate = self.gate.read().await;
+        let location = self.location(id)?;
+        let lane = self
+            .state()
+            .lanes
+            .get(location.lane_id as usize)
+            .ok_or_else(|| StoreError::corrupt("lane out of bounds"))?
+            .clone();
+        let payload = bincode::serialize(&EmbeddingRecord { values })
+            .map_err(|error| StoreError::Internal(format!("embedding encode: {error}")))?;
+        self.commit_lane_locked(
+            lane,
+            NewBatch::single(Record::new(KIND_META, format!("embedding:{id}"), payload)),
+            vec![None],
+            true,
+        )
+        .await
+    }
+
     pub async fn flush(&self) -> Result<(), StoreError> {
         self.snapshot().await
     }
@@ -1792,6 +1817,13 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                     push_change(&context.changes, entry);
                 }
             }
+            KIND_META if record.key.starts_with("embedding:") => {
+                if let Some(id) = record.key.strip_prefix("embedding:") {
+                    if let Ok(record) = bincode::deserialize::<EmbeddingRecord>(&record.payload) {
+                        index.set_embedding(id, record.values);
+                    }
+                }
+            }
             KIND_META if record.key.starts_with("folder:") => {
                 if let Ok(folder) = FolderRecord::decode(&record.payload) {
                     apply_folder(&mut folders, folder);
@@ -2031,6 +2063,13 @@ fn apply_batch_to_maps(
                     push_change_map(changes, entry);
                 }
             }
+            KIND_META if record.key.starts_with("embedding:") => {
+                if let Some(id) = record.key.strip_prefix("embedding:") {
+                    if let Ok(record) = bincode::deserialize::<EmbeddingRecord>(&record.payload) {
+                        index.set_embedding(id, record.values);
+                    }
+                }
+            }
             KIND_META if record.key.starts_with("folder:") => {
                 if let Ok(folder) = FolderRecord::decode(&record.payload) {
                     apply_folder(folders, folder);
@@ -2210,6 +2249,22 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn persists_embeddings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Hello", "world"))
+            .unwrap();
+        futures::executor::block_on(db.set_embedding("1", vec![1.0, 0.0])).unwrap();
+        drop(db);
+
+        let db = Db::open(&path, options()).unwrap();
+        let hits = db.search(&SearchQuery::new().account("alice").similarity(&[1.0, 0.0]));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "1");
     }
 
     #[test]

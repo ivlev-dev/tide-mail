@@ -11,7 +11,8 @@ use tide_proto::{
     FlagsRequest, FolderCreateRequest, FolderDeleteRequest, FolderListRequest, FolderRenameRequest,
     GetMessageRequest, GetMessageResponse, ListRequest, ListResponse, Mailbox, MailboxListRequest,
     MailboxListResponse, MoveRequest, RefreshRequest, SearchHit as ProtoSearchHit, SearchRequest,
-    SearchResponse, SendRequest, SendResponse, SendWithAttachmentsRequest, flags_mode,
+    SearchResponse, SendRequest, SendResponse, SendWithAttachmentsRequest, SetEmbeddingRequest,
+    SimilarRequest, flags_mode,
 };
 use tide_store::{SearchQuery, StoreError};
 use uuid::Uuid;
@@ -819,6 +820,63 @@ async fn route(
             )
             .await
             .map_err(|error| ApiError::internal(error.to_string()))
+        }
+        ("POST", "/v1/search/similar") => {
+            let started = Instant::now();
+            let request = SimilarRequest::decode(&request.body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            ensure_account(&account, &request.account_id)?;
+            let mut query = SearchQuery::new()
+                .account(account.id.clone())
+                .similarity(&request.embedding)
+                .limit(request.limit.clamp(1, 500) as usize)
+                .offset(request.offset as usize)
+                .include_deleted(request.include_deleted);
+            if let Some(mailbox) = request.mailbox {
+                query = query.mailbox(mailbox);
+            }
+            let (hits, total) = app.db.search_page(&query);
+            let mut proto_hits = Vec::new();
+            for hit in &hits {
+                if let Some(meta) = app.db.get_message_meta(&hit.id) {
+                    proto_hits.push(ProtoSearchHit {
+                        message: doc_meta_to_proto(&meta),
+                        score: hit.score,
+                        snippet: hit.snippet.clone(),
+                    });
+                }
+            }
+            send_proto(
+                conn,
+                200,
+                SearchResponse {
+                    total: total as u64,
+                    took_micros: started.elapsed().as_micros() as u64,
+                    hits: proto_hits,
+                },
+            )
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))
+        }
+        ("POST", "/v1/messages/embedding") => {
+            let request = SetEmbeddingRequest::decode(&request.body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            ensure_account(&account, &request.account_id)?;
+            let Some(meta) = app.db.get_message_meta(&request.message_id) else {
+                return Err(ApiError::not_found("message not found"));
+            };
+            if meta.account_id != account.id {
+                return Err(ApiError::forbidden("message belongs to another account"));
+            }
+            if request.embedding.is_empty() || request.embedding.len() > 8192 {
+                return Err(ApiError::bad_request("invalid embedding size"));
+            }
+            app.db
+                .set_embedding(&request.message_id, request.embedding)
+                .await?;
+            send_proto(conn, 200, AckResponse { affected: 1 })
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))
         }
         ("POST", "/v1/messages/flags") => {
             let request = FlagsRequest::decode(&request.body)
