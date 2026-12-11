@@ -19,19 +19,19 @@ cargo run --release -p tide-store --example bench
 ## Результат на тестовой машине
 
 ```text
-messages=5000 append=224ms (22335/s) snapshot=19ms search100=12.3ms hits=5000 reopen=9.7ms
-same-account concurrent messages=16000 append=158ms (101112/s) apply_pending=16000
-multi-account concurrent messages=16000 append=165ms (97025/s)
+messages=5000 append=135ms (37069/s) snapshot=21ms search100=12.4ms hits=5000 reopen=9.2ms
+same-account concurrent messages=16000 append=125ms (128246/s) apply_pending=16000
+multi-account concurrent messages=16000 append=127ms (126085/s)
 ```
 
 | Метрика | Значение |
 |---|---|
-| durable append, один поток | ~22 000 msg/s |
-| group commit, same account | ~101 000 msg/s |
-| group commit, 8 accounts | ~97 000 msg/s |
-| snapshot 5k | ~19 мс |
+| durable append, один поток | ~37 000 msg/s |
+| group commit, same account | ~128 000 msg/s |
+| group commit, 8 accounts | ~126 000 msg/s |
+| snapshot 5k | ~21 мс |
 | поиск, 100 запросов | ~12 мс |
-| reopen со снапшотом | ~10 мс |
+| reopen со снапшотом | ~9 мс |
 
 Цифры зависят от диска: `RWF_DSYNC` упирается в fsync/кэш накопителя. На NVMe результаты выше, на HDD — ниже.
 
