@@ -62,12 +62,11 @@ blob_dir = "./data/blobs"
 - HTTP: `503` с сообщением сканера;
 - sync: `ERROR` с retryable-кодом `UNAVAILABLE`.
 
-`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; scan queue отслеживает `quarantine_folder` (по умолчанию `Quarantine`). `ScanTask.original_mailbox` позволяет вернуть письмо в исходную папку, если она известна; SMTP-путь без неё возвращает clean-письмо в `INBOX`.
+`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; SMTP async и scan queue используют `quarantine_folder`. `ScanTask.original_mailbox` позволяет вернуть письмо в исходную папку; SMTP-путь передаёт исходную папку `INBOX`, поэтому clean-письмо возвращается туда.
 
 ## Ограничения
 
 - Карантин — папка, без UI release; письмо можно переместить вручную через API/sync-клиент.
-- SMTP async использует папку `Quarantine`; scan queue отслеживает `quarantine_folder`, поэтому при смене имени папки нужно учитывать это несоответствие.
-- Async scan использует in-memory очередь; после рестарта письма из `Quarantine` пересканируются.
-- Нет проверки уже сохранённых писем и повторного scan при обновлении баз (кроме `/v1/admin/rescan`).
+- Async scan использует in-memory очередь; после рестарта письма из `quarantine_folder` пересканируются.
+- Повторный scan уже сохранённых писем доступен только через `/v1/admin/rescan`.
 - External command — доверенная конфигурация администратора.
