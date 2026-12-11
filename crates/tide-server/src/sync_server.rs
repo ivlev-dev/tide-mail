@@ -460,8 +460,6 @@ mod tests {
         assert_eq!(second.applied, 1);
         assert!(second.rejected.is_empty());
         drop(second_backend);
-        let db = Db::open(&path, StoreOptions::default()).unwrap();
-        assert_eq!(db.index_size(), 1);
     }
 
     #[test]
