@@ -178,8 +178,13 @@ impl Registry {
         Ok((token, refresh, account))
     }
 
-    pub fn revoke_refresh_token(&self, token: &str) {
-        self.refresh_tokens.write().remove(token);
+    pub fn revoke_account(&self, account_id: &str) {
+        self.tokens
+            .write()
+            .retain(|_, entry| entry.account_id != account_id);
+        self.refresh_tokens
+            .write()
+            .retain(|_, entry| entry.account_id != account_id);
     }
 
     pub fn validate_token(&self, token: &str) -> Result<Account, AuthError> {

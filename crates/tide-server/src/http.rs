@@ -584,6 +584,7 @@ async fn route(
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/v1/auth/logout") => {
             app.registry.revoke_token(&token);
+            app.registry.revoke_account(&account.id);
             send_proto(conn, 200, AckResponse { affected: 1 })
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))
@@ -974,12 +975,17 @@ async fn send_raw(
 ) -> Result<(String, bool), ApiError> {
     if let Some(scanner) = app.antivirus.clone() {
         let bytes = raw.clone();
-        let handle = monoio::spawn_blocking(move || scanner.scan(&bytes));
+        let handle = monoio::spawn_blocking(move || scanner.scan_checked(&bytes));
         match handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+            Ok(crate::virus_scan::ScanOutcome::Clean) => {}
+            Ok(crate::virus_scan::ScanOutcome::Infected(error)) => {
                 return Err(ApiError::bad_request(format!(
                     "antivirus rejected message: {error}"
+                )));
+            }
+            Ok(crate::virus_scan::ScanOutcome::Unavailable(error)) => {
+                return Err(ApiError::unavailable(format!(
+                    "antivirus is unavailable: {error}"
                 )));
             }
             Err(_) => return Err(ApiError::internal("antivirus task cancelled")),

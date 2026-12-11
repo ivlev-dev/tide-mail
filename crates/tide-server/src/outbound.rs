@@ -154,6 +154,7 @@ impl OutboundQueue {
         dane: bool,
         reports: Option<Arc<Reports>>,
         authenticator: Option<Arc<MessageAuthenticator>>,
+        auth: Option<Arc<(String, String)>>,
     ) -> Arc<Self> {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
@@ -184,6 +185,7 @@ impl OutboundQueue {
             let policy = Arc::clone(&policy);
             let reports = reports.clone();
             let authenticator = authenticator.clone();
+            let auth = auth.clone();
             let workdir = workdir.clone();
             let delays = delays.clone();
             std::thread::Builder::new()
@@ -201,6 +203,7 @@ impl OutboundQueue {
                             dane,
                             reports.as_ref(),
                             authenticator.as_ref(),
+                            auth.as_ref().map(|value| value.as_ref()),
                             &delays,
                             &job,
                         );
@@ -360,6 +363,7 @@ fn deliver_with_retry(
     dane: bool,
     reports: Option<&Arc<Reports>>,
     authenticator: Option<&Arc<MessageAuthenticator>>,
+    auth: Option<&(String, String)>,
     delays: &DelayScheduler,
     job: &OutboundJob,
 ) {
@@ -445,7 +449,7 @@ fn deliver_with_retry(
             }
         }
     }
-    match deliver_once(hostname, tls, policy, dane, reports, job, &raw) {
+    match deliver_once(hostname, tls, policy, dane, reports, auth, job, &raw) {
         Ok(host) => {
             eprintln!("outbound {} -> {}: delivered", job.from, job.to);
             let mut delivered_job = job.clone();
@@ -757,6 +761,7 @@ fn deliver_once(
     policy: &Arc<MtaStsCache>,
     dane: bool,
     reports: Option<&Arc<Reports>>,
+    auth: Option<&(String, String)>,
     job: &OutboundJob,
     raw: &[u8],
 ) -> Result<String, DeliverFailure> {
@@ -791,6 +796,7 @@ fn deliver_once(
             &host,
             job,
             raw,
+            auth,
         ) {
             Ok(()) => return Ok(host),
             Err(error) => {
@@ -817,6 +823,7 @@ fn deliver_host(
     host: &str,
     job: &OutboundJob,
     raw: &[u8],
+    auth: Option<&(String, String)>,
 ) -> Result<(), DeliverFailure> {
     let mut local_ip = String::new();
     let mut last_error = String::new();
@@ -914,7 +921,12 @@ fn deliver_host(
             if let Some(reports) = reports {
                 record_tls_success(reports, job, host, policy_type, &local_ip);
             }
-            let client = SmtpClient::new(tls_stream);
+            let mut client = SmtpClient::new(tls_stream);
+            if let Some((user, password)) = auth {
+                client.auth_login(user, password).map_err(|error| {
+                    DeliverFailure::new(host, &local_ip, format!("SMTP AUTH failed: {error}"))
+                })?;
+            }
             return send_with_client(client, hostname, job, raw)
                 .map_err(|error| DeliverFailure::from_send(host, &local_ip, error));
         }

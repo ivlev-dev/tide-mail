@@ -945,14 +945,21 @@ async fn deliver(
     if !async_quarantine {
         if let Some(scanner) = app.antivirus.clone() {
             let raw = data.clone();
-            let handle = monoio::spawn_blocking(move || scanner.scan(&raw));
+            let handle = monoio::spawn_blocking(move || scanner.scan_checked(&raw));
             match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+                Ok(crate::virus_scan::ScanOutcome::Clean) => {}
+                Ok(crate::virus_scan::ScanOutcome::Infected(error)) => {
                     eprintln!("antivirus rejected message: {error}");
                     return tide_smtp::Reply::new(
                         550,
                         "5.7.1 Message rejected by antivirus scanner",
+                    );
+                }
+                Ok(crate::virus_scan::ScanOutcome::Unavailable(error)) => {
+                    eprintln!("antivirus unavailable: {error}");
+                    return tide_smtp::Reply::new(
+                        451,
+                        "4.7.1 Antivirus scanner is temporarily unavailable",
                     );
                 }
                 Err(_) => eprintln!("antivirus task cancelled"),

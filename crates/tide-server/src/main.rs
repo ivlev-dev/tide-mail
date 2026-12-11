@@ -211,6 +211,14 @@ fn main() {
             .outbound_dir
             .clone()
             .unwrap_or_else(|| config.server.data_path.with_file_name("outbound"));
+        let outbound_auth = if config.outbound.auth_user.is_empty() {
+            None
+        } else {
+            Some(Arc::new((
+                config.outbound.auth_user.clone(),
+                config.outbound.auth_password.clone(),
+            )))
+        };
         Some(outbound::OutboundQueue::start(
             outbound_dir,
             config.server.hostname.clone(),
@@ -224,6 +232,7 @@ fn main() {
             config.server.dane,
             reports.clone(),
             email_auth.clone(),
+            outbound_auth,
         ))
     } else {
         None

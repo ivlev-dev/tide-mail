@@ -115,9 +115,6 @@ impl SyncBackend for StoreSyncBackend {
                         if payload.account_id != account_id {
                             return Err(SyncError::Unauthorized("account mismatch".into()));
                         }
-                        if let Some(scanner) = &self.antivirus {
-                            scanner.scan(&payload.raw).map_err(SyncError::Backend)?;
-                        }
                         let message_id = if payload.message_id.is_empty() {
                             uuid::Uuid::new_v4().to_string()
                         } else {
@@ -133,7 +130,17 @@ impl SyncBackend for StoreSyncBackend {
                             };
                         }
                         if let Some(scanner) = &self.antivirus {
-                            scanner.scan(&payload.raw).map_err(SyncError::Backend)?;
+                            match scanner.scan_checked(&payload.raw) {
+                                crate::virus_scan::ScanOutcome::Clean => {}
+                                crate::virus_scan::ScanOutcome::Infected(reason) => {
+                                    return Err(SyncError::Backend(format!("infected: {reason}")));
+                                }
+                                crate::virus_scan::ScanOutcome::Unavailable(reason) => {
+                                    return Err(SyncError::Backend(format!(
+                                        "unavailable: {reason}"
+                                    )));
+                                }
+                            }
                         }
                         let mut message = tide_core::parse_message(
                             &payload.raw,

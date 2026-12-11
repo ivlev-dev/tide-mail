@@ -25,6 +25,8 @@ pub struct Config {
     pub blob: BlobSettings,
     #[serde(default)]
     pub burl: BurlSettings,
+    #[serde(default)]
+    pub outbound: OutboundSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,6 +355,15 @@ impl DkimSettings {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct OutboundSettings {
+    #[serde(default)]
+    pub auth_user: String,
+    #[serde(default)]
+    pub auth_password: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsSettings {
     #[serde(default)]
     pub cert_path: Option<PathBuf>,
@@ -541,6 +552,13 @@ impl Config {
         {
             return Err(ConfigError::Invalid(
                 "burl.imap_enabled requires imap_hosts, imap_user and imap_password".into(),
+            ));
+        }
+        if self.server.outbound_enabled
+            && self.outbound.auth_user.is_empty() != self.outbound.auth_password.is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "outbound.auth_user and outbound.auth_password must be set together".into(),
             ));
         }
         if self.dkim.is_enabled()
