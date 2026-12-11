@@ -60,9 +60,9 @@ standby_retry_secs = 2
 - периодический `POST /v1/admin/backup` на общий backup-volume;
 - orchestrator/keepalived/DNS переключает трафик на standby;
 - standby восстанавливает последний backup и запускается;
-- `/health` используется как readiness/liveness.
+- `/health` используется как liveness, `/ready` — как readiness.
 
-Это даёт RPO = интервал backup, RTO = время restore + старт. Для RPO≈0 нужна потоковая репликация lane-логов или внешний shared block storage с fencing; это roadmap.
+Это даёт RPO = интервал backup, RTO = время restore + старт. Для RPO≈0 нужна потоковая репликация lane-логов или внешний shared block storage с fencing; потоковая репликация не реализована и остаётся в roadmap.
 
 ## Рекомендации
 

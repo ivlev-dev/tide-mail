@@ -24,6 +24,14 @@ Apply-пул обновляет нужный account-shard; `delete`/`flags` и�
 
 `search_page` возвращает `(hits, total)`, где `total` — число совпадений до применения `limit`/`offset`. Для глобального запроса total суммируется по всем account-шардам.
 
+## Эмбеддинги
+
+`SearchIndex` хранит `embeddings: AHashMap<message_id, Vec<f32>>`. `SearchQuery::similarity(&[f32])` добавляет косинусную близость к BM25 (или заменяет её при пустом тексте); документы без эмбеддинга отбрасываются. Векторы входят в снапшот и явно переносятся компакцией; `move` в пределах аккаунта не меняет account-шард.
+
+## ACL
+
+ACL хранится не в индексе, а в `Db` (`acls: HashMap<acl_key, permissions>`). Шардирование индекса на ACL не влияет: проверки `can_read`/`can_write`/`can_manage` идут по ключу `owner\0folder\0grantee`.
+
 ## Snapshot
 
 Снапшот сериализует `ShardedIndex` целиком (Vec<SearchIndex>). Старые снапшоты с другой версией отбрасываются, выполняется полный replay.

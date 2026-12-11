@@ -1,6 +1,6 @@
 # Tide Mail
 
-All-in-one почтовый сервер на Rust: SMTP с TLS/STARTTLS/implicit TLS, собственное mmap-хранилище, полнотекстовый поиск, бинарный REST API на `silent-protocol` и sync-протокол вместо IMAP/JMAP.
+All-in-one почтовый сервер на Rust: SMTP с TLS/STARTTLS/implicit TLS, собственное mmap-хранилище, полнотекстовый и векторный поиск, ACL на папки, бинарный REST API на `silent-protocol` и sync-протокол вместо IMAP/JMAP.
 
 Репозиторий: <https://github.com/ivlev-dev/tide-mail>
 
@@ -138,9 +138,15 @@ with smtplib.SMTP("127.0.0.1", 2525) as smtp:
 | POST | `/v1/messages/list` |
 | POST | `/v1/messages/get` |
 | POST | `/v1/search` |
+| POST | `/v1/search/similar` |
+| POST | `/v1/messages/embedding` |
 | POST | `/v1/messages/flags` |
 | POST | `/v1/messages/delete` |
 | POST | `/v1/messages/move` |
+| POST | `/v1/folders/acl/set` |
+| POST | `/v1/folders/acl/list` |
+| POST | `/v1/folders/acl/delete` |
+| POST | `/v1/shared/messages/list` |
 | POST | `/v1/send` |
 
 Подробности и типы: [docs/api.md](docs/api.md).
@@ -150,7 +156,7 @@ with smtplib.SMTP("127.0.0.1", 2525) as smtp:
 Один файл, mmap, без отдельного WAL:
 
 - superblock A/B с generation и CRC32C;
-- lane на аккаунт, каждый lane — свой io_uring-ring и writer-поток;
+- lane на аккаунт (аккаунт хешируется в один из lane), каждый lane — свой io_uring-ring и writer-поток;
 - батч пишется одним `IORING_OP_WRITEV` с `RWF_DSYNC` (fallback — `pwritev2`);
 - footer батча — commit-запись, torn tail отбрасывается;
 - повреждение в середине lane не перезаписывается и даёт `Corrupt`;
@@ -207,13 +213,14 @@ E2E-тест (`crates/tide-server/tests/e2e.rs`) поднимает сервер
 - HTTP TLS (`http_tls`); CORS по умолчанию закрыт (`Access-Control-Allow-Origin: null`).
 - `PUT_MESSAGE` через sync, идемпотентный после рестарта.
 - Blob-store вложений, ClamAV/external antivirus, backup API, account-sharded индекс.
+- Векторный поиск: `POST /v1/messages/embedding` и `/v1/search/similar` (косинусная близость), эмбеддинги в `META embedding:<id>` и снапшоте.
+- ACL на папки: READ=1/WRITE=2/MANAGE=4, общие папки в `/v1/mailboxes`, `/v1/shared/messages/list`.
 - Rate limit, audit log и admin API.
 
 ## Roadmap
 
-- Векторный семантический поиск и эмбеддинги (секция в формате зарезервирована).
-- ACL на уровне папок и JMAP-совместимый шлюз.
-- Потоковая репликация lane-логов.
+- JMAP-совместимый шлюз — не реализован.
+- Потоковая репликация lane-логов — не реализована.
 
 ## Лицензия
 

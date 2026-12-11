@@ -15,9 +15,10 @@
 ### Аутентификация и доступ
 
 - Пароли: Argon2id с солью.
-- API: случайный UUID-токен (122 бита), TTL, отзыв при logout.
+- API: случайный UUID-токен (122 бита), TTL, отзыв при logout; refresh-токен живёт 30 дней, одноразовый и отзывается вместе с аккаунтом.
 - Admin API: отдельный `X-Admin-Token`, сравнение constant-time.
 - `account_id` в каждом запросе сверяется с аккаунтом токена.
+- ACL папок: `READ=1`, `WRITE=2`, `MANAGE=4`; shared-папки доступны только по явному гранту, cross-account доступ без ACL запрещён.
 - SMTP submission: AUTH PLAIN/LOGIN, при настроенном TLS — только после STARTTLS.
 - SMTP relay: inbound запрещает внешних получателей; submission — только при `outbound_enabled`.
 
@@ -52,7 +53,7 @@
 
 | Риск | Уровень | Статус |
 |---|---|---|
-| Rate limit на SMTP/HTTP/API/sync | высокий | реализовано (token bucket по IP) |
+| Rate limit на SMTP/HTTP/API/sync | высокий | реализовано (sliding window по IP) |
 | Блокировка после серии неудачных AUTH | средний | реализовано (per IP+account) |
 | Bearer/refresh-токены только в памяти | средний | by design; refresh одноразовый, 30 дней, сбрасывается при рестарте |
 | CORS по умолчанию закрыт | низкий/средний | по умолчанию `null`; задать `cors_allowed_origins` или `cors_allow_any` |
@@ -68,10 +69,10 @@
 ## Рекомендации перед production
 
 1. Включить `http_tls` и реальный сертификат.
-2. Поставить reverse proxy с rate limit/WAF.
-3. Ограничить CORS конкретным Origin.
+2. Поставить reverse proxy с WAF и внешним rate limit.
+3. Если нужен браузерный клиент — открыть только конкретные Origin в CORS.
 4. Включить `email_auth`, `mta_sts`, `dane`, `spam`.
 5. Закрыть 25/587/465/8080/9093 firewall-политикой; sync только для доверенных сетей.
 6. Права `0600` на `mail.tide`, DKIM-ключ, `tide.toml`.
 7. Настроить backup и мониторинг ошибок `outbound`.
-8. Добавить rate limit на AUTH/RCPT и virus-scan hook.
+8. Периодически проверять карантин и обновления антивирусных баз.

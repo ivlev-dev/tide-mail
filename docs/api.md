@@ -42,9 +42,15 @@ Authorization: Bearer <token>
 | POST | `/v1/folders/create` | `FolderCreateRequest` | `AckResponse` |
 | POST | `/v1/folders/rename` | `FolderRenameRequest` | `AckResponse` |
 | POST | `/v1/folders/delete` | `FolderDeleteRequest` | `AckResponse` |
+| POST | `/v1/folders/acl/set` | `AclRequest` | `AckResponse` |
+| POST | `/v1/folders/acl/list` | `AclListRequest` | `AclListResponse` |
+| POST | `/v1/folders/acl/delete` | `AclRequest` | `AckResponse` |
 | POST | `/v1/messages/list` | `ListRequest` | `ListResponse` |
+| POST | `/v1/shared/messages/list` | `SharedListRequest` | `ListResponse` |
 | POST | `/v1/messages/get` | `GetMessageRequest` | `GetMessageResponse` |
 | POST | `/v1/search` | `SearchRequest` | `SearchResponse` |
+| POST | `/v1/search/similar` | `SimilarRequest` | `SearchResponse` |
+| POST | `/v1/messages/embedding` | `SetEmbeddingRequest` | `AckResponse` |
 | POST | `/v1/messages/flags` | `FlagsRequest` | `AckResponse` |
 | POST | `/v1/messages/delete` | `DeleteRequest` | `AckResponse` |
 | POST | `/v1/messages/move` | `MoveRequest` | `AckResponse` |
@@ -57,7 +63,7 @@ Authorization: Bearer <token>
 | POST | `/v1/admin/gc-blobs` | — | `AckResponse` |
 | POST | `/v1/admin/rescan` | — | `AckResponse` |
 
-`account_id` во всех запросах должен совпадать с аккаунтом токена.
+`account_id` во всех запросах должен совпадать с аккаунтом токена. Исключение — ACL/shared-эндпоинты: `account_id` остаётся аккаунтом вызывающего, а `owner_account_id` задаёт владельца общей папки.
 
 Админ-эндпоинты требуют заголовок `X-Admin-Token`, равный `server.admin_token`. Если токен не задан, админ-API отключён.
 
@@ -82,6 +88,37 @@ SearchRequest {
 Поиск идёт по in-memory индексу, без обращения к диску. Поддерживаются AND-термы, поля, фильтры аккаунта/папки/`include_deleted`; на уровне `tide-store::SearchQuery` также доступны `flags_required`, `flags_excluded`, `date_from`, `date_to`.
 
 `POST /v1/messages/list` учитывает `unread_only` и возвращает `total` по выбранной папке (или по аккаунту). Неизвестный `flags` mode в `/v1/messages/flags` даёт `400`.
+
+## Векторный поиск
+
+```rust
+SetEmbeddingRequest { account_id, message_id, embedding: Vec<f32> }
+SimilarRequest {
+    account_id,
+    embedding: Vec<f32>,
+    mailbox: Option<String>,
+    include_deleted: bool,
+    limit,
+    offset,
+}
+```
+
+- `POST /v1/messages/embedding` сохраняет эмбеддинг (1..8192 значений) для письма своего аккаунта. Запись хранится как `META embedding:<id>`, попадает в снапшот (`SNAPSHOT_VERSION = 7`) и переживает компакцию.
+- `POST /v1/search/similar` считает косинусную близость к переданному вектору и возвращает тот же `SearchResponse`; `total` — число писем с эмбеддингами, подходящих под фильтры, до пагинации. Письма без эмбеддинга в выдачу не попадают.
+
+## ACL на папки
+
+```rust
+AclRequest { account_id, owner_account_id, folder, grantee, permissions }
+AclListRequest { account_id, owner_account_id, folder }
+AclListResponse { entries: Vec<AclEntry { owner_account_id, folder, grantee, permissions }> }
+```
+
+- Биты прав: `READ = 1`, `WRITE = 2`, `MANAGE = 4`; допустимы только эти биты, `0` снимает доступ.
+- `/v1/folders/acl/set`, `/list` и `/delete` требуют `MANAGE` (владелец папки имеет его всегда).
+- `/v1/mailboxes` добавляет папки, где у вызывающего есть `READ`; `Mailbox.account_id` — владелец общей папки, `id` имеет вид `<owner>:<folder>`.
+- `/v1/shared/messages/list` (`SharedListRequest { account_id, owner_account_id, mailbox, limit, offset, unread_only, include_deleted }`) требует `READ` и возвращает письма владельца.
+- `get` и скачивание вложений требуют `READ` на папке владельца; `flags`, `delete` и `move` требуют `WRITE`; `/v1/shared/messages/list` требует `READ`.
 
 ## Тело запроса
 
@@ -120,6 +157,8 @@ let body = login.encode()?;
 - `tide_core::Message` — полное письмо, включая raw MIME и вложения.
 - `tide_proto::MessageMeta` — метаданные для списков/поиска.
 - `tide_proto::MessageBody` — text/html, вложения, raw.
+- `tide_proto::SetEmbeddingRequest` / `SimilarRequest` — векторный поиск; эмбеддинги хранятся отдельными `META`-записями.
+- `tide_proto::AclRequest` / `AclEntry` — ACL общих папок.
 - Вложения в API адресуются индексом (`AttachmentMeta.id`), blob можно забрать через sync `BLOB_REQUEST`.
 
 ## Вложения

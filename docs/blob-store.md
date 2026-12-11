@@ -1,6 +1,6 @@
 # Blob-store вложений
 
-Все непустые вложения выносятся из `Message` в content-addressed blob-store на диске. В stores остаётся `Attachment` с `data = []` и ссылка `blobref:<message_id>:<attachment_id>`; `raw` для сообщения с вынесенными вложениями очищается и собирается при чтении через `tide_core::render_raw` (`Db::render_message`).
+Все непустые вложения выносятся из `Message` в content-addressed blob-store на диске при записи через `append_message_with_blobs` (все серверные пути: SMTP, REST, sync). В stores остаётся `Attachment` с `data = []` и ссылка `blobref:<message_id>:<attachment_id>`; `raw` для сообщения с вынесенными вложениями очищается и собирается при чтении через `tide_core::render_raw` (`Db::render_message`).
 
 ## Структура
 
@@ -37,7 +37,7 @@ key = blobref:<message_id>:<attachment_id>
 
 ## Antivirus
 
-Сканирование выполняется до сохранения (SMTP, HTTP `/v1/send*`, sync `PUT_MESSAGE`). При `async_scan` письмо сначала попадает в `quarantine_folder`, а фоновая проверка переносит его в исходную папку или `infected_folder`. Подробнее: [antivirus.md](antivirus.md).
+Сканирование выполняется до сохранения (SMTP, HTTP `/v1/send*`, sync `PUT_MESSAGE`). При `async_scan` письмо сначала попадает в `Quarantine`, а фоновая проверка переносит его в `INBOX`/исходную папку (если известна) или `infected_folder`. Подробнее: [antivirus.md](antivirus.md).
 
 ## S3 backend
 

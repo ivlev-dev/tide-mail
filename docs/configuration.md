@@ -49,7 +49,7 @@
 | `audit_log_enabled` | bool | запись audit log |
 | `audit_log_path` | path? | файл audit log |
 
-Конфиг загружается с `deny_unknown_fields`: неизвестный ключ — ошибка запуска. При первом создании `tide.toml` получает права `0600`. Валидируются адреса, уникальность listener-адресов, `workers` (1..1024), `token_ttl_hours`, `data_lanes`, дубли аккаунтов и обязательные поля секций.
+Конфиг загружается с `deny_unknown_fields`: неизвестный ключ — ошибка запуска. При первом создании `tide.toml` получает права `0600`. Валидируются адреса, уникальность listener-адресов, `workers` (1..1024), `token_ttl_hours`, `data_lanes`, дубли аккаунтов и обязательные поля секций. CORS по умолчанию закрыт (`Access-Control-Allow-Origin: null`).
 
 ## `[tls]`
 

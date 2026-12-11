@@ -60,7 +60,7 @@ multi-account concurrent messages=16000 append=106ms (151225/s)
 22. **Шардированный apply.** До 8 воркеров; токенизация вынесена из-под `catalog`/`changes` write-lock.
 23. **Локатор id → shard.** `ShardedIndex` больше не перебирает 16 шардов на get/update/delete.
 24. **Snapshot-чанки по ссылкам.** При открытии чанки не клонируются; snapshot-поля перемещаются.
-25. **Compaction пачками.** 100 сообщений на `append_messages_with_blobs`, один fsync на пачку; папки сохраняются.
+25. **Compaction пачками.** 100 сообщений на `append_messages_with_blobs`, один fsync на пачку; папки, ACL и эмбеддинги сохраняются.
 26. **Outbound scheduler.** Delayed/retry через min-heap без `sleep` и потока на письмо; 4 worker’а.
 27. **Общий Tokio runtime.** DNS/email-auth больше не создают runtime на каждое письмо.
 28. **Кэш DKIM-файла.** PEM читается с диска один раз.
@@ -77,8 +77,9 @@ multi-account concurrent messages=16000 append=106ms (151225/s)
 - `RWF_DSYNC` на каждый батч: максимизирует durability, но ограничивает throughput диском. Опция `Durability::None` есть для benchmark, но не для production.
 - `snapshot`/`compact` берут write-barrier: запись ждёт, чтение продолжается.
 - HTTP поддерживает keep-alive: соединение переиспользуется для нескольких запросов.
-- Rate limit есть для HTTP, SMTP, sync и AUTH (token bucket по IP); при перегрузке он сам становится точкой сериализации.
+- Rate limit есть для HTTP, SMTP, sync и AUTH (sliding window по IP); при перегрузке он сам становится точкой сериализации.
 - Индекс полностью в RAM; 100k писем с большими телами требуют планирования памяти.
+- Векторный поиск — точный перебор эмбеддингов в account-шарде (без ANN/HNSW); стоимость растёт линейно с числом писем с эмбеддингами.
 
 ## Рекомендации
 

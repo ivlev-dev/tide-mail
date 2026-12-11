@@ -19,23 +19,25 @@
 
 - `EHLO` / `HELO`
 - `MAIL FROM`, `RCPT TO`, `DATA`, `RSET`, `NOOP`, `QUIT`
-- `SIZE`, `8BITMIME`, `SMTPUTF8`, `PIPELINING`
+- `SIZE`, `8BITMIME`, `SMTPUTF8`; `PIPELINING` рекламируется, но команды обрабатываются последовательно
 - `CHUNKING` / `BDAT`
 - `BINARYMIME` (только через `BDAT`)
 - `DSN`: `RET`, `ENVID`, `NOTIFY`, `ORCPT`
-- `REQUIRETLS`, `FUTURERELEASE` (`HOLDFOR`/`HOLDUNTIL`), `DELIVERBY` (`BY=<секунды>;<R|N>`)
+- `REQUIRETLS`, `FUTURERELEASE` (`HOLDFOR`/`HOLDUNTIL`), `DELIVERBY` (`BY=<секунды>;<R|N>`); `FUTURERELEASE`/`DELIVERBY` применяются к outbound-очереди, локальная доставка их игнорирует
 - IDNA-домены и IPv4/IPv6 address literals
 - `STARTTLS`
-- `AUTH PLAIN`, `AUTH LOGIN`, cancel через `*`
+- `AUTH PLAIN`, `AUTH LOGIN` (initial response и два challenge), cancel через `*`
 - `VRFY`, `HELP`
 - enhanced status codes
-- trace-заголовки `Received`, `Return-Path`, `Delivered-To`, loop limit
+- trace-заголовки `Received`, отдельные `Return-Path` и `Delivered-To`, loop limit
 - `LHLO` и per-recipient ответы в режиме LMTP
 - `BURL <url> [LAST]` на submission: `https://` с защитой от SSRF, `imap://` через доверенный IMAP-хост
 
+Неизвестные параметры `MAIL FROM`/`RCPT TO` отклоняются с `555 5.5.4`.
+
 ## LMTP
 
-При `lmtp_addr` сервер работает в режиме LMTP: принимает только `LHLO`, а после `DATA`/`BDAT` возвращает отдельный ответ на каждого получателя. Это удобно для локальной доставки из внешнего MTA.
+При `lmtp_addr` сервер работает в режиме LMTP: принимает только `LHLO` (`HELO` отклоняется с `500`), а после `DATA`/`BDAT` возвращает отдельный ответ на каждого получателя. Это удобно для локальной доставки из внешнего MTA.
 
 ## Очередь и DSN
 
@@ -74,7 +76,8 @@ imap_starttls = false
 ## AUTH
 
 - `AUTH PLAIN [base64(\0user\0password)]`
-- `AUTH LOGIN` с двумя challenge (`Username:`, `Password:`)
+- `AUTH LOGIN [base64(username)]` с оставшимися challenge (`Password:`), либо двумя challenge (`Username:`, `Password:`)
+- `AUTH` запрещён внутри почтовой транзакции (`503 5.5.1`).
 - Пароли хранятся в конфиге и хешируются Argon2id при старте.
 - На submission без TLS AUTH разрешён только если TLS не настроен (dev-режим).
 
@@ -127,16 +130,19 @@ private_key_path = "./certs/dkim.key"
 
 ## Отправка
 
-Submission принимает внешних получателей, если `outbound_enabled = true`. Задание пишется в персистентную очередь `outbound/<id>.bin` и передаётся worker'у:
+Submission принимает внешних получателей, если `outbound_enabled = true`. Envelope-from сверяется с аутентифицированным пользователем (`5.7.1` при несовпадении). Задание пишется в персистентную очередь `outbound/<id>.bin` и передаётся worker'у:
 
-- MX-резолв через `hickory-resolver`, сортировка по preference;
+- MX-резолв через `hickory-resolver`, сортировка по preference; null MX отклоняется, NXDOMAIN даёт ошибку доставки;
 - fallback на A/AAAA домена, если MX нет;
 - подключение к порту 25;
 - opportunistic STARTTLS, если сервер объявил его и `outbound_tls = true`;
-- DKIM-подпись, если настроен `[dkim]`;
-- экспоненциальный backoff (1 минута → 4 часа), максимальный возраст задания 5 суток; неудачное задание остаётся в очереди.
+- MTA-STS и DANE (fail-closed) при включении;
+- AUTH LOGIN только после STARTTLS, если заданы `[outbound] auth_user`/`auth_password`;
+- DKIM/ARC/DKIM2-подпись, если настроен `[dkim]`;
+- экспоненциальный backoff (1 минута → 4 часа), максимальный возраст задания 5 суток; 4xx повторяются, 5xx считаются permanent; retry-state (`attempts`, `last_attempt_at`, `next_attempt`) сохраняется на диск;
+- после permanent failure исходное задание удаляется, DSN ставится в очередь отдельным заданием.
 
-Ограничения: нет MTA-STS/DANE, нет DSN/bounce-обработки.
+Ограничения: outbound не добавляет `SIZE=` в `MAIL FROM`; `FUTURERELEASE`/`DELIVERBY` действуют только для очереди, не для локальной доставки.
 
 ## Проверка вручную
 

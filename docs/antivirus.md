@@ -14,11 +14,11 @@ infected_folder = "Virus"
 
 - `async_scan = false` — письмо сканируется до ответа SMTP/API.
 - `async_scan = true` — входящее письмо сразу кладётся в `Quarantine`, SMTP отвечает `250`, фоновый поток сканирует:
-  - clean → исходная папка (для писем из карантина), иначе `INBOX`;
+  - clean → `INBOX` (или `original_mailbox`, если задача его содержит);
   - infected → `infected_folder`;
   - scanner error → остаётся в `Quarantine`.
 
-Очередь сканирования bounded (1024 задачи); при переполнении задача не ставится в очередь. Письма, уже лежащие в `Junk`, при clean-скане не переносятся в `INBOX`.
+Письма, уже лежащие в `Junk` или другой папке, clean-скан не переносит в `INBOX`: перемещение выполняется только для отправителя из карантина. Очередь сканирования ограничена 1024 задачами; при переполнении задача не ставится в очередь.
 
 Rescan существующих писем:
 
@@ -27,7 +27,7 @@ POST /v1/admin/rescan
 X-Admin-Token: ...
 ```
 
-При старте воркер сам ставит в очередь всё, что лежит в `Quarantine`.
+При старте воркер сам ставит в очередь всё, что лежит в `quarantine_folder` (по умолчанию `Quarantine`).
 
 ## Режимы
 
@@ -62,11 +62,12 @@ blob_dir = "./data/blobs"
 - HTTP: `503` с сообщением сканера;
 - sync: `ERROR` с retryable-кодом `UNAVAILABLE`.
 
-`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; scan queue отслеживает `quarantine_folder` (по умолчанию `Quarantine`). При `async_scan` исходная папка письма восстанавливается после clean-скана, а не подменяется на `INBOX`.
+`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; scan queue отслеживает `quarantine_folder` (по умолчанию `Quarantine`). `ScanTask.original_mailbox` позволяет вернуть письмо в исходную папку, если она известна; SMTP-путь без неё возвращает clean-письмо в `INBOX`.
 
 ## Ограничения
 
 - Карантин — папка, без UI release; письмо можно переместить вручную через API/sync-клиент.
+- SMTP async использует папку `Quarantine`; scan queue отслеживает `quarantine_folder`, поэтому при смене имени папки нужно учитывать это несоответствие.
 - Async scan использует in-memory очередь; после рестарта письма из `Quarantine` пересканируются.
 - Нет проверки уже сохранённых писем и повторного scan при обновлении баз (кроме `/v1/admin/rescan`).
 - External command — доверенная конфигурация администратора.

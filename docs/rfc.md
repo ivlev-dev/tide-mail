@@ -1,6 +1,6 @@
 # RFC coverage
 
-Ниже — фактическое покрытие, а не маркетинг. `Full` — реализовано и покрыто тестами, `Partial` — реализовано частично, `No` — отсутствует. IMAP и JMAP не планируются: Tide Mail использует собственный sync-протокол.
+Ниже — фактическое покрытие, а не маркетинг. `Full` — реализовано и покрыто тестами, `Partial` — реализовано частично, `No` — отсутствует. IMAP не поддерживается; JMAP сейчас не поддерживается, JMAP-совместимый шлюз — только roadmap. Tide Mail использует собственный sync-протокол.
 
 ## SMTP
 
@@ -9,22 +9,22 @@
 | RFC 5321 | SMTP | Full |
 | RFC 5321 §4.4 | Trace `Received` | Full |
 | RFC 5321 §4.5.4.1 | `Received` loop limit | Full |
-| RFC 1870 | `SIZE` | Full |
+| RFC 1870 | `SIZE` | Partial (входящий; outbound не отправляет `SIZE`) |
 | RFC 6152 | `8BITMIME` | Full |
 | RFC 6531/6532 | `SMTPUTF8` | Full |
-| RFC 2920 | `PIPELINING` | Full |
+| RFC 2920 | `PIPELINING` | Partial (только рекламируется) |
 | RFC 3030 | `CHUNKING`/`BDAT` | Full |
 | RFC 3030 | `BINARYMIME` | Full |
 | RFC 3461 | DSN-параметры `RET`, `ENVID`, `NOTIFY`, `ORCPT` | Full |
-| RFC 3464 | Формат DSN | Full |
+| RFC 3464 | Формат DSN | Partial (генерация; входящий DSN не разбирается структурно) |
 | RFC 4954 | AUTH, initial response, cancel | Full |
 | RFC 3207 | STARTTLS | Full |
 | RFC 6409 | Submission | Full |
 | RFC 8689 | `REQUIRETLS` | Full |
 | RFC 2033 | LMTP | Full |
 | RFC 4468 | `BURL` | Full |
-| RFC 4865 | `FUTURERELEASE` | Full |
-| RFC 2852 | `DELIVERBY` | Full |
+| RFC 4865 | `FUTURERELEASE` | Partial (параметр принимается и передаётся в outbound; локальная доставка не удерживается) |
+| RFC 2852 | `DELIVERBY` | Partial (параметр принимается и передаётся в outbound; локальная доставка не применяет дедлайн) |
 | RFC 5321 §4.1.4 | Source routes | Full |
 | RFC 5321 §4.1.3 | Address literals | Full |
 | RFC 5321 §4.1.2 | IDNA-домены | Full |
@@ -32,12 +32,14 @@
 Что именно Partial:
 
 - **RFC 5321**: основной протокол, source-route stripping и address rewriting на входе; устаревшие `EXPN`/`ETRN`/`TURN` явно отклоняются с `502 5.5.1`.
+- **SIZE**: сервер объявляет `SIZE` и проверяет `MAIL FROM ... SIZE=`, но outbound не добавляет `SIZE=` в `MAIL FROM` и не учитывает лимит получателя.
+- **PIPELINING**: capability рекламируется в EHLO, но конвейерная обработка команд не реализована; сервер отвечает на команды последовательно.
 - **SMTPUTF8**: UTF-8 адреса, IDNA и NFC-нормализация local-part работают; outbound добавляет `SMTPUTF8`, а при его отсутствии перекодирует заголовки в RFC 2047 encoded-words. Non-ASCII envelope отклоняется без SMTPUTF8.
 - **BINARYMIME**: входящий `BODY=BINARYMIME` принимается только через `BDAT`, outbound использует `BDAT`, если сервер объявил `CHUNKING`, и `BODY=BINARYMIME` для бинарных тел.
 - **REQUIRETLS**: флаг принимается, сохраняется в очереди, запрещает plaintext/STARTTLS-fallback и передаётся дальше.
-- **DSN format**: multipart/report, `message/delivery-status`, `Original-Recipient`, `Original-Envelope-Id`, `RET=FULL`, `Arrival-Date`, `Last-Attempt-Date`, `Remote-MTA`, `Final-Log-ID`, `Will-Retry-Until`, `Deliver-By-Date` и `Future-Release-Request` есть.
-- **FUTURERELEASE**: `HOLDFOR=<секунды>` и `HOLDUNTIL=<RFC 3339 UTC>`, EHLO объявляет максимум, проверяется конфликт с `DELIVERBY`.
-- **DELIVERBY**: `BY=<секунды>;<R|N>`, `R` прекращает попытки и шлёт failure DSN `5.4.7`, `N` шлёт delayed DSN `4.4.7` и продолжает попытки; параметр передаётся дальше с оставшимся временем.
+- **DSN format**: multipart/report, `message/delivery-status`, `Original-Recipient`, `Original-Envelope-Id`, `RET=FULL`, `Arrival-Date`, `Last-Attempt-Date`, `Remote-MTA`, `Final-Log-ID`, `Will-Retry-Until`, `Deliver-By-Date` и `Future-Release-Request` есть. Входящие DSN обрабатываются как обычный MIME без структурного разбора bounce-полей.
+- **FUTURERELEASE**: `HOLDFOR=<секунды>` и `HOLDUNTIL=<RFC 3339 UTC>`, EHLO объявляет максимум, проверяется конфликт с `DELIVERBY`; удержание применяется только к outbound-очереди, локальная доставка выполняется сразу.
+- **DELIVERBY**: `BY=<секунды>;<R|N>`, `R` прекращает попытки и шлёт failure DSN `5.4.7`, `N` шлёт delayed DSN `4.4.7` и продолжает попытки; параметр передаётся дальше с оставшимся временем. Для локальной доставки дедлайн не применяется.
 - **Source routes**: входящий source route отбрасывается при валидации адреса.
 - **BURL**: команда `BURL <url> [LAST]` только для submission. Поддерживаются `https://`, `imap://` с `UID` и `imap://` с `URLAUTH` через `URLFETCH`; allowlist хостов и TLS обязательны.
 
@@ -94,7 +96,7 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 ## Не SMTP
 
 - IMAP4rev1/rev2 — не поддерживается осознанно.
-- JMAP — не поддерживается осознанно.
+- JMAP — не поддерживается; JMAP-совместимый шлюз не реализован и остаётся в roadmap.
 - ManageSieve — нет.
 - CalDAV/CardDAV — нет.
 - S/MIME, OpenPGP — нет.
@@ -102,4 +104,4 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 
 ## Приоритеты для следующего RFC-покрытия
 
-1. IMAP/JMAP не планируются осознанно.
+1. JMAP-совместимый шлюз и потоковая репликация — roadmap, сейчас не реализованы. IMAP не планируется.

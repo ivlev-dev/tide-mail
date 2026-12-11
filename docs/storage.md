@@ -71,12 +71,12 @@ BatchFooter (64 B)
 
 ## Снапшоты индекса
 
-`Db::snapshot()` (и `flush()`) сериализует `SearchIndex`, каталог сообщений, change log и позиции lane в bincode + zstd. Снапшот режется на чанки по 8 МиБ и пишется в index lane (lane 1) как `META`-записи `snap:<id>:<chunk>`, затем манифест `snap:<id>`.
+`Db::snapshot()` (и `flush()`) сериализует `SearchIndex` (включая эмбеддинги), каталог сообщений, change log, папки, ACL, blob-refs и позиции lane в bincode + zstd. Формат снапшота версионирован (`SNAPSHOT_VERSION = 7`). Снапшот режется на чанки по 8 МиБ и пишется в index lane (lane 1) как `META`-записи `snap:<id>:<chunk>`, затем манифест `snap:<id>`.
 
 При старте:
 
 1. Сканируется index lane и выбирается манифест с максимальным `id`, у которого есть все чанки.
-2. Индекс, каталог и change log восстанавливаются из снапшота.
+2. Индекс (с эмбеддингами), каталог, change log, папки и ACL восстанавливаются из снапшота.
 3. Data lane сканируются от `min(header.checkpoint_head, snapshot.head)`, батчи с `seq <= snapshot.seq` пропускаются.
 4. Всё, что после снапшота, применяется заново.
 
@@ -88,7 +88,7 @@ BatchFooter (64 B)
 
 1. Берёт эксклюзивный write-barrier (новые записи ждут, читатели работают).
 2. Создаёт новый файл `<name>.compact` с теми же параметрами lane.
-3. Переносит все активные сообщения (с учётом флагов/папок), заново раскладывая вложения в blob-store; если blob отсутствует, но ссылки на него не было, вложение просто остаётся пустым, а не теряется.
+3. Переносит все активные сообщения (с учётом флагов/папок), эмбеддинги и ACL, заново раскладывая вложения в blob-store; если blob отсутствует, но ссылки на него не было, вложение просто остаётся пустым, а не теряется.
 4. Делает снапшот и закрывает новый файл.
 5. Атомарно заменяет старый файл новым через `rename`, затем делает fsync каталога.
 6. Переоткрывает БД и подменяет `DbInner` через `ArcSwap`. Если reopen не удался, файл откатывается из `<name>.rollback` и ошибка возвращается вызывающему.
@@ -129,7 +129,12 @@ FolderRecord { account_id, name, role, deleted, created_at, updated_at }
 - Для сообщений с вынесенными вложениями `raw` очищается в хранилище и собирается при чтении через `tide_core::render_raw` (`Db::render_message`).
 - GC blob: `POST /v1/admin/gc-blobs` с grace-периодом.
 
-Векторная секция зарезервирована, эмбеддинги в текущей итерации не подключены.
+## Векторный поиск и ACL
+
+- `Db::set_embedding` пишет `META`-запись `embedding:<message_id>` с `Vec<f32>`; apply-поток держит вектор в `SearchIndex` соответствующего account-шарда.
+- `SearchQuery::similarity` добавляет косинусную близость к BM25; `similar`-запросы без текста ранжируются только по косинусу, письма без эмбеддинга не попадают в выдачу.
+- Эмбеддинги входят в снапшот (`SNAPSHOT_VERSION = 7`) и переносятся компакцией.
+- ACL папок хранится `META`-записями с ключом `acl:<owner>\0<folder>\0<grantee>` и битами `READ=1`, `WRITE=2`, `MANAGE=4`; `0` означает снятие доступа. ACL также входит в снапшот и компакцию.
 
 ## API
 
@@ -139,6 +144,8 @@ let receipt = db.append_message(message).await?;
 let hits = db.search(&SearchQuery::new().account("alice@example.com").text("invoice"));
 let cursor = db.sync_cursor("alice@example.com");
 let changes = db.sync_changes("alice@example.com", 0, 100);
+db.set_embedding("message-id", vec![0.1, 0.2, 0.3]).await?;
+let similar = db.search(&SearchQuery::new().account("alice@example.com").similarity(&[0.1, 0.2, 0.3]));
 db.flush().await?;
 ```
 

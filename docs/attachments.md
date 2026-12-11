@@ -42,7 +42,7 @@ Content-Type: <content_type>
 Content-Disposition: attachment; filename="<filename>"
 ```
 
-Проверяется принадлежность письма аккаунту токена. `Db::get_attachment` сначала смотрит inline `data`, затем `blobref` + blob-store. Sync-клиент может получить тот же blob через `BLOB_REQUEST` с range (до 8 МиБ за чанк); для S3 диапазон читается через `GetRange`, без загрузки всего объекта.
+Проверяется принадлежность письма аккаунту токена или наличие `READ` на папке владельца (ACL). `Db::get_attachment` сначала смотрит inline `data`, затем `blobref` + blob-store. Sync-клиент может получить тот же blob через `BLOB_REQUEST` с range (до 8 МиБ за чанк); для S3 диапазон читается через `GetRange`, без загрузки всего объекта.
 
 ## Antivirus
 
