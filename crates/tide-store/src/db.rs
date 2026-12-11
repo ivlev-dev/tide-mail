@@ -1042,10 +1042,10 @@ impl Db {
         let batch = Arc::new(batch);
         let receipt = lane.append(Arc::clone(&batch)).await?;
         if !wait_apply {
-            let catalog = &self.state().catalog;
+            let inner = self.state();
             for (record_index, record) in batch.records.iter().enumerate() {
                 if record.kind == KIND_MESSAGE {
-                    catalog.insert(
+                    inner.catalog.insert(
                         record.key.clone(),
                         Location {
                             lane_id: receipt.lane_id,
@@ -1054,6 +1054,13 @@ impl Db {
                             record_index,
                         },
                     );
+                } else if record.kind == KIND_META && record.key.starts_with("blobref:") {
+                    if let Ok(reference) = BlobRefRecord::decode(&record.payload) {
+                        inner.blob_refs.write().insert(
+                            format!("{}:{}", reference.message_id, reference.attachment_id),
+                            reference.blob_id,
+                        );
+                    }
                 }
             }
         }
@@ -1140,7 +1147,12 @@ impl Db {
     }
 
     pub fn get_message_meta(&self, id: &str) -> Option<DocMeta> {
-        self.state().index.get_meta(id)
+        let inner = self.state();
+        if let Some(meta) = inner.index.get_meta(id) {
+            return Some(meta);
+        }
+        let message = Self::get_message_inner(&inner, id).ok().flatten()?;
+        Some(crate::index::Doc::from(&message).meta())
     }
 
     pub fn message_account(&self, id: &str) -> Option<String> {
@@ -1622,6 +1634,10 @@ impl Db {
 
     pub async fn flush(&self) -> Result<(), StoreError> {
         self.snapshot().await
+    }
+
+    pub async fn wait_applied(&self) -> Result<(), StoreError> {
+        self.state().apply.barrier().await
     }
 
     pub async fn snapshot(&self) -> Result<(), StoreError> {
@@ -2898,6 +2914,30 @@ mod tests {
         let message = db.get_message("1").unwrap().unwrap();
         assert_eq!(message.subject, "Fast");
         assert_eq!(message.account_id, "alice");
+        assert!(db.get_message_meta("1").is_some());
+    }
+
+    #[test]
+    fn fast_blob_append_exposes_attachment_and_meta() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let mut message = message("1", "alice", "Fast blob", "invoice body");
+        message.attachments.push(tide_core::Attachment {
+            filename: "file.bin".into(),
+            content_type: "application/octet-stream".into(),
+            size: 5,
+            data: b"hello".to_vec(),
+        });
+        futures::executor::block_on(db.append_message_with_blobs_fast(message)).unwrap();
+        assert!(db.get_message_meta("1").is_some());
+        assert_eq!(
+            futures::executor::block_on(db.get_attachment("1", 0)).unwrap(),
+            Some(b"hello".to_vec())
+        );
+        futures::executor::block_on(db.wait_applied()).unwrap();
+        let hits = db.search(&SearchQuery::new().account("alice").text("invoice"));
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

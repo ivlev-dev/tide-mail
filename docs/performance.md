@@ -91,7 +91,8 @@ multi-account concurrent messages=16000 append=127ms (126085/s)
 5. **Snippets on demand:** индекс не хранит body; поиск с текстом декодирует до `limit` сообщений для сниппетов. Это trade-off: RAM ниже, latency поиска зависит от размера письма.
 6. **Stats инкрементальные:** `total`/`unread` по mailbox обновляются при insert/flags/move/delete, `account_stats` больше не сканирует индекс (100k: ~12 мс → ~5 мкс).
 7. **Буферы keep-alive:** после крупного HTTP/SMTP/sync-запроса `BufferedConn` освобождает буфер до 64 КБ. Раньше соединение могло удерживать до 64 МБ capacity на каждое keep-alive-соединение.
-8. **Векторы нормализуются при записи**, поэтому cosine similarity — это dot product без повторного вычисления норм на каждый документ.
+8. **Векторы нормализуются при записи**, поэтому cosine similarity — это dot product без повторного вычисления норм на каждый документ. До 10 000 эмбеддингов на account-шард используется точный перебор; выше — HNSW (`hnsw_rs`, 64 связи, ef=200), который строится лениво и не сериализуется в снапшот (перестраивается при первом векторном запросе после рестарта).
+9. **Fast ingest:** SMTP и HTTP `/v1/send` пишут через detached apply, а read-эндпоинты (`list`, `search`, `mailboxes`, shared list) и sync `pull` ждут `wait_applied`. Это даёт ~2x на вставке без потери видимости для чтения (`bench_stages`: 5k fast ~60 мс против ~122 мс с ожиданием apply); `get_message_meta` умеет гидрировать метаданные из payload до apply.
 
 Поиск/list после изменений (50k писем): `search` ~10.8 мс, `list100` ~9.6 мс. До изменений: `search` ~11.1 мс. Ingest/append не ухудшился.
 

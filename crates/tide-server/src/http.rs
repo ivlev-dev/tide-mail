@@ -688,6 +688,10 @@ async fn route(
                 .ensure_default_folders(&account.id)
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?;
+            app.db
+                .wait_applied()
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
             let stats = app.db.account_stats(&account.id);
             let mut mailboxes = app
                 .db
@@ -735,6 +739,10 @@ async fn route(
             ensure_account(&account, &request.account_id)?;
             app.db
                 .ensure_default_folders(&account.id)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
+            app.db
+                .wait_applied()
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?;
             let stats = app.db.account_stats(&account.id);
@@ -889,6 +897,10 @@ async fn route(
             {
                 return Err(ApiError::forbidden("folder read access is not allowed"));
             }
+            app.db
+                .wait_applied()
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
             let mut query = SearchQuery::new()
                 .account(request.owner_account_id.clone())
                 .mailbox(request.mailbox.clone())
@@ -919,6 +931,10 @@ async fn route(
             let request = ListRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
             ensure_account(&account, &request.account_id)?;
+            app.db
+                .wait_applied()
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
             let mut query = SearchQuery::new()
                 .account(account.id.clone())
                 .limit(request.limit.clamp(1, 500) as usize)
@@ -983,6 +999,10 @@ async fn route(
             let request = SearchRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
             ensure_account(&account, &request.account_id)?;
+            app.db
+                .wait_applied()
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
             let mut query = SearchQuery::new()
                 .account(account.id.clone())
                 .limit(request.limit.clamp(1, 500) as usize)
@@ -1031,6 +1051,10 @@ async fn route(
             let request = SimilarRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
             ensure_account(&account, &request.account_id)?;
+            app.db
+                .wait_applied()
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?;
             let mut query = SearchQuery::new()
                 .account(account.id.clone())
                 .similarity(&request.embedding)
@@ -1274,7 +1298,7 @@ async fn send_raw(
         id.clone(),
     )
     .await?;
-    app.db.append_message_with_blobs(message).await?;
+    app.db.append_message_with_blobs_fast(message).await?;
     let mut queued = false;
     let external = envelope_to
         .iter()
@@ -1307,7 +1331,7 @@ async fn send_raw(
                 Uuid::new_v4().to_string(),
             )
             .await?;
-            app.db.append_message_with_blobs(copy).await?;
+            app.db.append_message_with_blobs_fast(copy).await?;
         }
     }
     Ok((id, queued))

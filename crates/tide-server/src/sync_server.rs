@@ -53,6 +53,8 @@ impl SyncBackend for StoreSyncBackend {
         include_deleted: bool,
         include_bodies: bool,
     ) -> Result<SyncChanges, SyncError> {
+        futures::executor::block_on(self.db.wait_applied())
+            .map_err(|error| SyncError::Backend(error.to_string()))?;
         let page = self.db.sync_changes(account_id, cursor.seq, limit);
         if page.history_lost {
             return Err(SyncError::InvalidState(

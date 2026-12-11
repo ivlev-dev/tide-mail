@@ -1101,7 +1101,7 @@ async fn deliver(
                 return tide_smtp::Reply::new(451, "4.3.0 Temporary parse failure");
             }
         };
-        if let Err(error) = app.db.append_message_with_blobs(message).await {
+        if let Err(error) = app.db.append_message_with_blobs_fast(message).await {
             eprintln!("smtp store: {error}");
             return tide_smtp::Reply::new(451, "4.3.0 Temporary storage failure");
         }
