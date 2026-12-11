@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use futures_channel::oneshot;
-use io_uring::IoUring;
+use io_uring::{IoUring, opcode, types};
 
 use crate::batch::{DecodedBatch, NewBatch, encode_batch};
 use crate::error::StoreError;
@@ -241,6 +241,13 @@ fn run_lane(
         checkpoint_seq,
         durability,
     };
+    let mut ring = match IoUring::new(8) {
+        Ok(ring) => Some(ring),
+        Err(error) => {
+            eprintln!("lane {lane_id}: io_uring unavailable ({error}), using pwritev2");
+            None
+        }
+    };
     if init_tx.send(Ok(())).is_err() {
         return;
     }
@@ -325,6 +332,7 @@ fn run_lane(
             .map(|item| item.encoded.as_slice())
             .collect::<Vec<_>>();
         if let Err(error) = write_iovecs_at(
+            ring.as_mut(),
             state.fd,
             &parts,
             state.head,
@@ -398,17 +406,89 @@ fn persist_lane_header(file: &File, state: &LaneState) -> Result<(), StoreError>
         checkpoint_seq: state.checkpoint_seq,
         checkpoint_head: state.checkpoint_head,
     };
-    write_all_at(
-        &mut IoUring::new(2).map_err(StoreError::Io)?,
-        file.as_raw_fd(),
-        &header.encode(),
-        state.base,
-        true,
-    )?;
+    write_all_at(file.as_raw_fd(), &header.encode(), state.base, true)?;
     Ok(())
 }
 
 pub(crate) fn write_iovecs_at(
+    ring: Option<&mut IoUring>,
+    fd: RawFd,
+    parts: &[&[u8]],
+    offset: u64,
+    durable: bool,
+) -> Result<(), StoreError> {
+    match ring {
+        Some(ring) => write_iovecs_uring(ring, fd, parts, offset, durable),
+        None => write_iovecs_sync(fd, parts, offset, durable),
+    }
+}
+
+fn write_iovecs_uring(
+    ring: &mut IoUring,
+    fd: RawFd,
+    parts: &[&[u8]],
+    offset: u64,
+    durable: bool,
+) -> Result<(), StoreError> {
+    let mut iovecs = parts
+        .iter()
+        .map(|slice| libc::iovec {
+            iov_base: slice.as_ptr() as *mut libc::c_void,
+            iov_len: slice.len(),
+        })
+        .collect::<Vec<_>>();
+    let mut offset = offset;
+    let mut start = 0usize;
+    while start < iovecs.len() {
+        let entry = opcode::Writev::new(
+            types::Fd(fd),
+            iovecs[start..].as_ptr(),
+            (iovecs.len() - start) as u32,
+        )
+        .offset(offset)
+        .rw_flags(if durable { libc::RWF_DSYNC as i32 } else { 0 })
+        .build()
+        .user_data(1);
+        unsafe {
+            ring.submission()
+                .push(&entry)
+                .map_err(|error| StoreError::Internal(format!("io_uring submit: {error}")))?;
+        }
+        submit_and_wait(ring, 1)?;
+        let completion = ring
+            .completion()
+            .next()
+            .ok_or_else(|| StoreError::Internal("io_uring completion queue is empty".into()))?;
+        let result = completion.result();
+        if result < 0 {
+            return Err(StoreError::Io(std::io::Error::from_raw_os_error(-result)));
+        }
+        let mut written = result as usize;
+        if written == 0 {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "io_uring write returned zero",
+            )));
+        }
+        offset += written as u64;
+        while written > 0 && start < iovecs.len() {
+            let length = iovecs[start].iov_len;
+            if written >= length {
+                written -= length;
+                start += 1;
+            } else {
+                iovecs[start].iov_base = unsafe {
+                    (iovecs[start].iov_base as *mut u8).add(written) as *mut libc::c_void
+                };
+                iovecs[start].iov_len -= written;
+                written = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_iovecs_sync(
     fd: RawFd,
     parts: &[&[u8]],
     offset: u64,
@@ -462,36 +542,23 @@ pub(crate) fn write_iovecs_at(
     Ok(())
 }
 
+fn submit_and_wait(ring: &mut IoUring, count: usize) -> Result<(), StoreError> {
+    loop {
+        match ring.submit_and_wait(count) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => continue,
+            Err(error) => return Err(StoreError::Io(error)),
+        }
+    }
+}
+
 pub(crate) fn write_all_at(
-    _ring: &mut IoUring,
     fd: RawFd,
     bytes: &[u8],
     offset: u64,
     durable: bool,
 ) -> Result<(), StoreError> {
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let slice = &bytes[written..];
-        let iovec = libc::iovec {
-            iov_base: slice.as_ptr() as *mut libc::c_void,
-            iov_len: slice.len(),
-        };
-        let flags = if durable { libc::RWF_DSYNC } else { 0 };
-        let result =
-            unsafe { libc::pwritev2(fd, &iovec, 1, (offset + written as u64) as i64, flags) };
-        if result < 0 {
-            return Err(StoreError::Io(std::io::Error::last_os_error()));
-        }
-        let result = result as usize;
-        if result == 0 {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "pwritev2 returned zero",
-            )));
-        }
-        written += result;
-    }
-    Ok(())
+    write_iovecs_sync(fd, &[bytes], offset, durable)
 }
 
 pub(crate) fn replay_lane(

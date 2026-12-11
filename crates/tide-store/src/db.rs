@@ -452,7 +452,6 @@ impl Db {
         };
         let mut lanes = Vec::with_capacity(superblock.lane_count as usize);
         let mut lane_seqs = HashMap::new();
-        let mut init_ring = io_uring::IoUring::new(8).map_err(StoreError::Io)?;
 
         for lane_id in 0..superblock.lane_count {
             let base = lane_base(&superblock, lane_id)?;
@@ -518,13 +517,7 @@ impl Db {
                 checkpoint_seq,
                 checkpoint_head,
             };
-            write_all_at(
-                &mut init_ring,
-                file.as_raw_fd(),
-                &recovered.encode(),
-                base,
-                true,
-            )?;
+            write_all_at(file.as_raw_fd(), &recovered.encode(), base, true)?;
             if lane_id >= FIRST_DATA_LANE {
                 lane_seqs.insert(lane_id, seq);
             }
@@ -1595,21 +1588,8 @@ impl Db {
         let mut superblock = inner.superblock.clone();
         superblock.generation = generation;
         let bytes = superblock.encode();
-        let mut ring = io_uring::IoUring::new(8).map_err(StoreError::Io)?;
-        write_all_at(
-            &mut ring,
-            inner.file.as_raw_fd(),
-            &bytes,
-            SUPERBLOCK_A_OFFSET,
-            true,
-        )?;
-        write_all_at(
-            &mut ring,
-            inner.file.as_raw_fd(),
-            &bytes,
-            SUPERBLOCK_B_OFFSET,
-            true,
-        )?;
+        write_all_at(inner.file.as_raw_fd(), &bytes, SUPERBLOCK_A_OFFSET, true)?;
+        write_all_at(inner.file.as_raw_fd(), &bytes, SUPERBLOCK_B_OFFSET, true)?;
         Ok(())
     }
 }
@@ -1898,7 +1878,6 @@ fn initialize_file(file: &File, options: &StoreOptions) -> Result<(), StoreError
     };
     superblock.validate()?;
     file.set_len(file_size(&superblock)?)?;
-    let mut ring = io_uring::IoUring::new(8).map_err(StoreError::Io)?;
     for lane_id in 0..lane_count {
         let base = lane_base(&superblock, lane_id)?;
         let header = LaneHeader {
@@ -1909,23 +1888,11 @@ fn initialize_file(file: &File, options: &StoreOptions) -> Result<(), StoreError
             checkpoint_seq: 0,
             checkpoint_head: base + LANE_HEADER_SIZE,
         };
-        write_all_at(&mut ring, file.as_raw_fd(), &header.encode(), base, true)?;
+        write_all_at(file.as_raw_fd(), &header.encode(), base, true)?;
     }
     let bytes = superblock.encode();
-    write_all_at(
-        &mut ring,
-        file.as_raw_fd(),
-        &bytes,
-        SUPERBLOCK_A_OFFSET,
-        true,
-    )?;
-    write_all_at(
-        &mut ring,
-        file.as_raw_fd(),
-        &bytes,
-        SUPERBLOCK_B_OFFSET,
-        true,
-    )?;
+    write_all_at(file.as_raw_fd(), &bytes, SUPERBLOCK_A_OFFSET, true)?;
+    write_all_at(file.as_raw_fd(), &bytes, SUPERBLOCK_B_OFFSET, true)?;
     Ok(())
 }
 
