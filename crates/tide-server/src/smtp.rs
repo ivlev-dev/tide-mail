@@ -776,6 +776,7 @@ fn blocked_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_unicast_link_local()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver_lmtp(
     app: &App,
     submission: bool,
@@ -813,6 +814,7 @@ async fn deliver_lmtp(
     replies
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn deliver(
     app: &App,
     submission: bool,

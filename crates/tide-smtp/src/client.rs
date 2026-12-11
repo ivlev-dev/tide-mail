@@ -460,7 +460,7 @@ fn checked_argument<'a>(value: &'a str, label: &str) -> Result<&'a str, SmtpErro
     Ok(value)
 }
 
-fn checked_recipients<'a>(recipients: &'a [String]) -> Result<Vec<&'a str>, SmtpError> {
+fn checked_recipients(recipients: &[String]) -> Result<Vec<&str>, SmtpError> {
     recipients
         .iter()
         .map(|recipient| checked_argument(recipient, "recipient"))

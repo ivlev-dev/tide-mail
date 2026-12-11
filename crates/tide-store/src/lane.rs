@@ -446,7 +446,7 @@ fn write_iovecs_uring(
             (iovecs.len() - start) as u32,
         )
         .offset(offset)
-        .rw_flags(if durable { libc::RWF_DSYNC as i32 } else { 0 })
+        .rw_flags(if durable { libc::RWF_DSYNC } else { 0 })
         .build()
         .user_data(1);
         unsafe {
