@@ -340,17 +340,15 @@ async fn handle_connection(
         {
             return Ok(());
         }
-        let frame = match monoio::time::timeout(
-            std::time::Duration::from_secs(300),
-            read_frame(&mut conn),
-        )
-        .await
-        {
-            Ok(Ok(Some(frame))) => frame,
-            Ok(Ok(None)) => return Ok(()),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Ok(()),
-        };
+        let frame =
+            match monoio::time::timeout(std::time::Duration::from_secs(300), read_frame(&mut conn))
+                .await
+            {
+                Ok(Ok(Some(frame))) => frame,
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(()),
+            };
         let handle = monoio::spawn_blocking(move || {
             let frames = session.handle(frame);
             (session, frames)

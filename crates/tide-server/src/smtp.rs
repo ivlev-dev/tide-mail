@@ -155,8 +155,7 @@ async fn handle_connection(
                             &format!("smtp:auth:{peer}"),
                             app.security.smtp_auth_pm,
                             std::time::Duration::from_secs(60),
-                        )
-                    {
+                        ) {
                         if let Some(audit) = &app.security.audit {
                             audit.record("smtp.auth.rate_limited", &format!("ip={peer}"));
                         }
@@ -237,10 +236,9 @@ async fn handle_connection(
                     let helo = session.helo().unwrap_or("unknown").to_string();
                     let max_hops = session.config().max_hops;
                     if lmtp {
-                        let replies = deliver_lmtp(
-                            &app, submission, peer, helo, envelope, data, max_hops,
-                        )
-                        .await;
+                        let replies =
+                            deliver_lmtp(&app, submission, peer, helo, envelope, data, max_hops)
+                                .await;
                         for reply in replies {
                             conn.write_all(&reply.to_wire()).await?;
                         }
@@ -779,7 +777,18 @@ async fn deliver_lmtp(
             .filter(|entry| &entry.address == recipient)
             .cloned()
             .collect();
-        replies.push(deliver(app, submission, peer, helo.clone(), one, data.clone(), max_hops).await);
+        replies.push(
+            deliver(
+                app,
+                submission,
+                peer,
+                helo.clone(),
+                one,
+                data.clone(),
+                max_hops,
+            )
+            .await,
+        );
     }
     replies
 }

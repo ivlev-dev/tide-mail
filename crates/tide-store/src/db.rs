@@ -1556,7 +1556,8 @@ async fn encode_snapshot(snapshot: Snapshot) -> Result<Vec<u8>, StoreError> {
         .map_err(|_| StoreError::Internal("snapshot encode worker stopped".into()))?
 }
 
-fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {    let workers = std::thread::available_parallelism()
+fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {
+    let workers = std::thread::available_parallelism()
         .map(|value| value.get().clamp(1, 8))
         .unwrap_or(1);
     let mut txs = Vec::with_capacity(workers);
@@ -2521,7 +2522,9 @@ mod tests {
         let path = directory.path().join("mail.tide");
         let db = Db::open(
             &path,
-            options().with_data_lanes(1).with_lane_capacity(4 * 1024 * 1024),
+            options()
+                .with_data_lanes(1)
+                .with_lane_capacity(4 * 1024 * 1024),
         )
         .unwrap();
         let body = bulky_body(600 * 1024);
@@ -2591,7 +2594,10 @@ mod tests {
         }
         let entries = &changes["alice"];
         assert!(entries.len() <= MAX_CHANGES_PER_ACCOUNT);
-        assert_eq!(entries.last().unwrap().seq, MAX_CHANGES_PER_ACCOUNT as u64 + 9);
+        assert_eq!(
+            entries.last().unwrap().seq,
+            MAX_CHANGES_PER_ACCOUNT as u64 + 9
+        );
     }
 
     #[test]

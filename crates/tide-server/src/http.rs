@@ -475,7 +475,8 @@ async fn route(
                 let Some(attachment) = message.attachments.get(index).cloned() else {
                     return Ok(None);
                 };
-                let Some(data) = futures::executor::block_on(db.get_attachment(&message_id, index))?
+                let Some(data) =
+                    futures::executor::block_on(db.get_attachment(&message_id, index))?
                 else {
                     return Ok(None);
                 };
@@ -984,8 +985,9 @@ fn validate_envelope(from: &str, to: &[String]) -> Result<(), ApiError> {
         return Err(ApiError::bad_request("no recipients"));
     }
     for recipient in to {
-        tide_smtp::address::validate_address(recipient, true)
-            .map_err(|error| ApiError::bad_request(format!("invalid recipient address: {error}")))?;
+        tide_smtp::address::validate_address(recipient, true).map_err(|error| {
+            ApiError::bad_request(format!("invalid recipient address: {error}"))
+        })?;
     }
     Ok(())
 }
