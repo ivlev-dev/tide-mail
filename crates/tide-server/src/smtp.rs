@@ -1069,7 +1069,7 @@ async fn deliver(
         let mailbox = if spam {
             "Junk"
         } else if async_quarantine {
-            "Quarantine"
+            app.config.antivirus.quarantine_folder.as_str()
         } else {
             "INBOX"
         };
@@ -1107,7 +1107,11 @@ async fn deliver(
         }
         if async_quarantine {
             if let Some(queue) = app.scan_queue.as_ref() {
-                queue.enqueue(id, recipient.clone(), true);
+                if spam {
+                    queue.enqueue(id, recipient.clone(), false);
+                } else {
+                    queue.enqueue_from(id, recipient.clone(), "INBOX");
+                }
             }
         }
     }

@@ -1131,6 +1131,12 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
         .lines
         .iter()
         .any(|line| line.eq_ignore_ascii_case("SMTPUTF8"));
+    let size_supported = ehlo.lines.iter().any(|line| {
+        line.eq_ignore_ascii_case("SIZE")
+            || line
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SIZE "))
+    });
     let envelope_utf8 = !job.from.is_ascii() || !job.to.is_ascii();
     let headers_utf8 = headers_need_smtputf8(raw);
     if envelope_utf8 && !smtputf8 {
@@ -1147,6 +1153,9 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
         return Err(SendError::new("recipient does not support BINARYMIME"));
     }
     let mut mail = format!("MAIL FROM:<{}>", job.from);
+    if size_supported {
+        mail.push_str(&format!(" SIZE={}", job.raw.len()));
+    }
     if needs_smtputf8 {
         mail.push_str(" SMTPUTF8");
     }
