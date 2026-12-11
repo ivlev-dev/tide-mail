@@ -115,6 +115,18 @@ impl SyncBackend for StoreSyncBackend {
                         } else {
                             payload.message_id
                         };
+                        if let Some(owner) = self.db.message_account(&message_id) {
+                            return if owner == account_id {
+                                Ok(())
+                            } else {
+                                Err(SyncError::Unauthorized(
+                                    "message belongs to another account".into(),
+                                ))
+                            };
+                        }
+                        if let Some(scanner) = &self.antivirus {
+                            scanner.scan(&payload.raw).map_err(SyncError::Backend)?;
+                        }
                         let mut message = tide_core::parse_message(
                             &payload.raw,
                             account_id,
@@ -153,6 +165,10 @@ impl SyncBackend for StoreSyncBackend {
                         continue;
                     }
                     None => {
+                        if operation.kind == op_kind::DELETE {
+                            applied += 1;
+                            continue;
+                        }
                         rejected.push(SyncReject {
                             message_id: operation.message_id,
                             code: 404,
@@ -381,4 +397,75 @@ async fn read_frame(conn: &mut BufferedConn) -> std::io::Result<Option<Frame>> {
     let frame = Frame::decode(&bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     Ok(Some(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tide_store::StoreOptions;
+
+    fn backend(path: &std::path::Path) -> Arc<StoreSyncBackend> {
+        let db = Db::open(
+            path,
+            StoreOptions::default()
+                .with_data_lanes(2)
+                .with_lane_capacity(4 * 1024 * 1024),
+        )
+        .unwrap();
+        StoreSyncBackend::new(db, None)
+    }
+
+    fn put(message_id: &str) -> SyncOperation {
+        SyncOperation {
+            kind: op_kind::PUT_MESSAGE,
+            message_id: message_id.into(),
+            flags: 0,
+            mailbox: "INBOX".into(),
+            payload: PutMessagePayload {
+                account_id: "alice".into(),
+                flags: 0,
+                mailbox: "INBOX".into(),
+                message_id: message_id.into(),
+                raw: b"From: a@example.com\r\nTo: b@example.com\r\nSubject: Test\r\n\r\nbody"
+                    .to_vec(),
+            }
+            .encode()
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn repeated_put_is_idempotent_across_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let first = backend(&path)
+            .push("alice", "txn1", vec![put("m1")])
+            .unwrap();
+        assert_eq!(first.applied, 1);
+        let second = backend(&path)
+            .push("alice", "txn1", vec![put("m1")])
+            .unwrap();
+        assert_eq!(second.applied, 1);
+        assert!(second.rejected.is_empty());
+        let db = Db::open(&path, StoreOptions::default()).unwrap();
+        assert_eq!(db.index_size(), 1);
+    }
+
+    #[test]
+    fn repeated_delete_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let backend = backend(&path);
+        backend.push("alice", "txn1", vec![put("m1")]).unwrap();
+        let delete = SyncOperation {
+            kind: op_kind::DELETE,
+            message_id: "m1".into(),
+            ..SyncOperation::default()
+        };
+        let first = backend.push("alice", "txn2", vec![delete.clone()]).unwrap();
+        assert_eq!(first.applied, 1);
+        let second = backend.push("alice", "txn2", vec![delete]).unwrap();
+        assert_eq!(second.applied, 1);
+        assert!(second.rejected.is_empty());
+    }
 }
