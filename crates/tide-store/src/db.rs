@@ -924,6 +924,22 @@ impl Db {
     ) -> Result<Receipt, StoreError> {
         let batch = Arc::new(batch);
         let receipt = lane.append(Arc::clone(&batch)).await?;
+        if !wait_apply {
+            let catalog = &self.state().catalog;
+            for (record_index, record) in batch.records.iter().enumerate() {
+                if record.kind == KIND_MESSAGE {
+                    catalog.insert(
+                        record.key.clone(),
+                        Location {
+                            lane_id: receipt.lane_id,
+                            batch_offset: receipt.offset,
+                            batch_len: receipt.total_len,
+                            record_index,
+                        },
+                    );
+                }
+            }
+        }
         let apply = &self.state().apply;
         if wait_apply {
             apply
@@ -2380,6 +2396,18 @@ mod tests {
         drop(db);
         let db = Db::open(&path, options()).unwrap();
         assert_eq!(db.index_size(), 400);
+    }
+
+    #[test]
+    fn fast_append_is_visible_immediately() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        futures::executor::block_on(db.append_message_fast(message("1", "alice", "Fast", "body")))
+            .unwrap();
+        let message = db.get_message("1").unwrap().unwrap();
+        assert_eq!(message.subject, "Fast");
+        assert_eq!(message.account_id, "alice");
     }
 
     #[test]
