@@ -12,6 +12,7 @@
 | `backup_dir` | path? | каталог backup-эндпоинта |
 | `blob_gc_grace_secs` | u64 | grace period GC |
 | `standby` | bool | ждать освобождения БД и стать primary |
+| `standby_retry_secs` | u64 | интервал повтора для standby |
 | `data_lanes` | u16 | число data-lane (1..128) |
 | `lane_capacity_mb` | u64 | ёмкость одного lane, МиБ |
 | `workers` | usize | число io_uring-воркеров |
@@ -19,16 +20,20 @@
 | `http_tls` | bool | HTTPS на `http_addr` |
 | `smtp_addr` | string? | MX/приём |
 | `smtps_addr` | string? | implicit TLS SMTP |
+| `lmtp_addr` | string? | LMTP |
 | `submission_addr` | string? | submission |
 | `sync_addr` | string? | sync TCP |
-| `token_ttl_hours` | u64 | TTL bearer-токенов |
+| `token_ttl_hours` | u64 | TTL bearer-токенов (1..8760) |
 | `outbound_enabled` | bool | включить исходящую очередь |
 | `outbound_tls` | bool | opportunistic STARTTLS |
 | `outbound_dir` | path? | очередь, по умолчанию рядом с `mail.tide` |
 | `dsn_enabled` | bool | генерировать DSN |
 | `mta_sts` | bool | проверять MTA-STS |
-| `dane` | bool | проверять DANE TLSA |
+| `dane` | bool | проверять DANE TLSA (fail-closed) |
 | `snapshot_interval_secs` | u64 | автоснапшоты (0 = выключить) |
+| `report_dir` | path? | каталог DMARC/TLS-RPT отчётов |
+| `dmarc_reports` | bool | формировать DMARC aggregate/failure отчёты |
+| `tls_rpt` | bool | формировать TLS-RPT отчёты |
 | `admin_token` | string? | доступ к `/v1/admin/*` |
 | `cors_allowed_origins` | string[] | разрешённые Origin для CORS |
 | `cors_allow_any` | bool | разрешить `Access-Control-Allow-Origin: *` |
@@ -43,6 +48,8 @@
 | `auth_lockout_seconds` | u64 | длительность блокировки AUTH |
 | `audit_log_enabled` | bool | запись audit log |
 | `audit_log_path` | path? | файл audit log |
+
+Конфиг загружается с `deny_unknown_fields`: неизвестный ключ — ошибка запуска. При первом создании `tide.toml` получает права `0600`. Валидируются адреса, уникальность listener-адресов, `workers` (1..1024), `token_ttl_hours`, `data_lanes`, дубли аккаунтов и обязательные поля секций.
 
 ## `[tls]`
 
@@ -77,6 +84,28 @@ prefix = "blobs"
 allow_http = false
 ```
 
+## `[burl]`
+
+```toml
+imap_enabled = true
+imap_hosts = ["imap.example.com"]
+imap_user = "submit"
+imap_password = "change-me"
+imap_port = 993
+imap_starttls = false
+```
+
+`imap_enabled = true` требует непустые `imap_hosts`, `imap_user` и `imap_password`.
+
+## `[outbound]`
+
+```toml
+auth_user = "relay-user"
+auth_password = "relay-password"
+```
+
+Если заданы оба ключа, outbound выполняет `AUTH LOGIN` только после успешного `STARTTLS`. Пара должна быть задана целиком; иначе конфиг не проходит валидацию.
+
 ## `[antivirus]`
 
 ```toml
@@ -106,9 +135,13 @@ external_command = "spamassassin"
 domain = "example.com"
 selector = "default"
 private_key_path = "/etc/tide/dkim.key"
+arc = true
+arc_selector = "arc"
+dkim2 = true
+dkim2_selector = "dkim2"
 ```
 
-Ключ читается RSA PKCS#1/PKCS#8 PEM.
+Ключ читается RSA PKCS#1/PKCS#8 PEM. `arc` включает запечатывание ARC, `dkim2` — подписи DKIM2.
 
 ## `[[accounts]]`
 
@@ -122,4 +155,4 @@ name = "Alice"
 
 ## Переменные окружения
 
-Сейчас конфигурация только через TOML. Секреты рекомендуется монтировать файлами с правами `0600`.
+Основная конфигурация — TOML, но admin token можно задать через `server.admin_token_env` (имя переменной окружения). Секреты рекомендуется монтировать файлами с правами `0600`; созданный автоматически `tide.toml` уже имеет `0600`.

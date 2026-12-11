@@ -402,6 +402,10 @@ impl SearchIndex {
         }
     }
 
+    pub fn embedding(&self, id: &str) -> Option<&[f32]> {
+        self.embeddings.get(id).map(Vec::as_slice)
+    }
+
     pub fn move_message(&mut self, id: &str, account_id: &str, mailbox: &str) {
         if let Some(doc_id) = self.by_id.get(id) {
             if let Some(slot) = self.slots.get_mut(*doc_id as usize) {
@@ -1225,6 +1229,11 @@ impl ShardedIndex {
             self.shards[shard].write().set_embedding(id, embedding);
             self.invalidate_shard(shard);
         }
+    }
+
+    pub fn embedding(&self, id: &str) -> Option<Vec<f32>> {
+        let shard = self.find_shard(id)?;
+        self.shards[shard].read().embedding(id).map(<[f32]>::to_vec)
     }
 
     pub fn move_message(&self, id: &str, account_id: &str, mailbox: &str) {

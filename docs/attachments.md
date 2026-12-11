@@ -1,6 +1,6 @@
 # Attachments
 
-Вложения хранятся внутри `Message` (`Vec<Attachment>`) и сжимаются вместе с payload. Для больших вложений формат допускает вынос blob в отдельную секцию, но текущая версия хранит данные inline.
+Все непустые вложения выносятся из `Message` в content-addressed blob-store (см. [blob-store.md](blob-store.md)). В записи сообщения остаются метаданные вложения и `data = []`, а также `blobref:`-ссылка; `raw` для таких сообщений очищается в хранилище и собирается при чтении через `tide_core::render_raw` (`Db::render_message`).
 
 ## Отправка с вложениями
 
@@ -42,10 +42,13 @@ Content-Type: <content_type>
 Content-Disposition: attachment; filename="<filename>"
 ```
 
-Проверяется принадлежность письма аккаунту токена. Sync-клиент может получить тот же blob через `BLOB_REQUEST` с range.
+Проверяется принадлежность письма аккаунту токена. `Db::get_attachment` сначала смотрит inline `data`, затем `blobref` + blob-store. Sync-клиент может получить тот же blob через `BLOB_REQUEST` с range (до 8 МиБ за чанк); для S3 диапазон читается через `GetRange`, без загрузки всего объекта.
+
+## Antivirus
+
+Вложения и сырое письмо проверяются antivirus-сканером до сохранения (SMTP, REST `/v1/send*`, sync `PUT_MESSAGE`). При недоступности сканера SMTP отвечает `451`, HTTP — `503`, sync — retryable `ERROR`; заражённое письмо отклоняется. Подробнее: [antivirus.md](antivirus.md).
 
 ## Ограничения
 
-- Inline-хранение увеличивает размер записи; для больших файлов нужен blob-store.
-- Нет virus-scan hook; его можно добавить как `SpamFilter`/external command.
+- Inline-хранение остаётся только для вызовов `Db::append_message` без blob-пути; серверные пути используют `append_message_with_blobs` и всегда выносят непустые вложения.
 - Нет отдельного upload-эндпоинта: файл передаётся вместе с отправкой или приходит по SMTP.

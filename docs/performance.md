@@ -51,13 +51,13 @@ multi-account concurrent messages=16000 append=106ms (151225/s)
 12. **Blob-store.** Вложения вынесены из payload, дедуплицируются по SHA-256.
 13. **Stopwords/HashSet.** Линейный поиск по списку стоп-слов заменён на HashSet, ASCII-токены не проходят Unicode-lowercase.
 14. **API stats без клонирования.** `account_stats` больше не копирует тела всех писем аккаунта при каждом list/mailboxes.
-15. **pwritev2 + RWF_DSYNC.** Lane-запись ушла с io_uring-SQE на прямой `pwritev2`, сеть остаётся на io_uring. Это дало ~17% на append.
-16. **Кэш поисковых запросов.** 512 запросов на шард с инвалидацией по версии; повторные запросы ~20 мкс.
+15. **io_uring WRITEV + RWF_DSYNC.** Группа батчей lane пишется через `IORING_OP_WRITEV`; при недоступности io_uring используется `pwritev2` с теми же флагами.
+16. **Кэш поисковых запросов.** 128 запросов на account-шард и 512 для глобальных запросов с инвалидацией по версии; повторные запросы ~20 мкс.
 17. **ahash.** Postings и `by_id` переведены на `AHashMap` для более быстрого хеширования терминов.
 19. **Без промежуточного буфера батча.** `encode_batch` пишет records прямо в итоговый буфер; убраны `records_buf` и копия.
 20. **Без копии payload.** `encode_record` не клонирует payload, если zstd не применяется.
-21. **writev вместо склейки.** Lane-группа пишется одним `pwritev2` по iovec, без сборки общего `Vec`.
-22. **Шардированный apply.** До 4 воркеров по lane; токенизация вынесена из-под `catalog`/`changes` write-lock.
+21. **writev вместо склейки.** Lane-группа пишется одним `IORING_OP_WRITEV` по iovec, без сборки общего `Vec`; fallback — `pwritev2`.
+22. **Шардированный apply.** До 8 воркеров; токенизация вынесена из-под `catalog`/`changes` write-lock.
 23. **Локатор id → shard.** `ShardedIndex` больше не перебирает 16 шардов на get/update/delete.
 24. **Snapshot-чанки по ссылкам.** При открытии чанки не клонируются; snapshot-поля перемещаются.
 25. **Compaction пачками.** 100 сообщений на `append_messages_with_blobs`, один fsync на пачку; папки сохраняются.
@@ -66,10 +66,10 @@ multi-account concurrent messages=16000 append=106ms (151225/s)
 28. **Кэш DKIM-файла.** PEM читается с диска один раз.
 29. **Auto-Submitted/DSN.** `is_dsn` без 8 КиБ lowercase-копии; `received_hops` только по заголовкам.
 30. **HTTP body без копии.** `send_proto`/`send_error`/вложения пишутся через `write_owned`.
-31. **Однопоточный apply.** Токенизация вынесена из-под `catalog`/`changes`, `AHashMap` для stem-кэша и stopwords, предварительный capacity для токенов.
+31. **Оптимизация apply.** Токенизация вынесена из-под `catalog`/`changes`, `AHashMap` для stem-кэша и stopwords, предварительный capacity для токенов.
 32. **Подсчёт токенов до стемминга.** Повторяющиеся слова стеммятся один раз (`tokenize_counts`), числовые токены отбрасываются. Индексация 5000 писем: ~92 → ~33 мс.
 33. **DashMap для catalog/changes.** Убраны глобальные `RwLock` с горячего пути apply.
-34. **Postings без шардового хеша.** Один shard по умолчанию, FNV-хеш не считается.
+34. **Postings на 16 шардов.** FNV-1a по терму распределяет обновления; отдельного общего хеша/одного shard больше нет.
 35. **`encode_message` с capacity.** `Message::encode_to` пишет в буфер, рассчитанный по `raw + body`.
 
 ## Узкие места
@@ -77,13 +77,13 @@ multi-account concurrent messages=16000 append=106ms (151225/s)
 - `RWF_DSYNC` на каждый батч: максимизирует durability, но ограничивает throughput диском. Опция `Durability::None` есть для benchmark, но не для production.
 - `snapshot`/`compact` берут write-barrier: запись ждёт, чтение продолжается.
 - HTTP поддерживает keep-alive: соединение переиспользуется для нескольких запросов.
-- SMTP/HTTP не имеют rate limit; при атаке возможен resource exhaustion.
+- Rate limit есть для HTTP, SMTP, sync и AUTH (token bucket по IP); при перегрузке он сам становится точкой сериализации.
 - Индекс полностью в RAM; 100k писем с большими телами требуют планирования памяти.
 
 ## Рекомендации
 
 1. Для высоких нагрузок: NVMe, отдельный диск под `mail.tide`, `data_lanes >= workers`.
 2. Включить `snapshot_interval_secs` (300–900) и периодическую компакцию в maintenance window.
-3. Для >100k писем — шардировать индекс по account/term.
-4. Добавить keep-alive и rate limit на HTTP/SMTP.
+3. Для >100k писем — увеличивать `data_lanes` и память; account-шардов фиксировано 16.
+4. Настроить лимиты rate limit под профиль нагрузки и держать reverse proxy для внешнего периметра.
 5. Мерить `iostat`/`fio` на целевом диске; `RWF_DSYNC` чувствителен к latency.

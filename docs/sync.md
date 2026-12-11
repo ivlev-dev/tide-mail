@@ -68,9 +68,9 @@ Cursor { lane: u32, seq: u64 }
 - `flags` для FLAGS
 - `mailbox` для MOVE
 - `deleted`
-- `payload` — зарезервировано под тело/вложения
+- `payload` — raw письма при `include_bodies = true`, иначе пусто
 
-`PULL` фильтрует по аккаунту, лимиту, папке и `include_deleted`.
+`PULL` фильтрует по аккаунту, лимиту, папке, `include_deleted` и `include_bodies`. `DELETE` приходит отдельным изменением (с `deleted = true`), а не только как отсутствие upsert. `CHANGES.next_cursor` — позиция после последнего отданного изменения, `ACK` подтверждает курсор и сохраняет его в сессии; `WATCH` без явного курсора использует подтверждённый.
 
 ## Push
 
@@ -83,15 +83,15 @@ Cursor { lane: u32, seq: u64 }
 | `MOVE` | смена папки |
 | `PUT_MESSAGE` | вставка нового письма (`PutMessagePayload`: account, mailbox, raw, flags, message_id) |
 
-`txn_id` идемпотентен: повторный push с тем же `txn_id` возвращает сохранённый результат. Ответ `PUSH_OK` содержит `applied`, `rejected`, `cursor`.
+`txn_id` идемпотентен в пределах TTL кэша (1 час), а `PUT_MESSAGE` с явным `message_id` идемпотентен и после рестарта: повторная вставка существующего письма не создаёт дубль. Ответ `PUSH_OK` содержит `applied`, `rejected`, `cursor`.
 
 ## Blob
 
-`BLOB_REQUEST { message_id, attachment_id, offset, length }` → `BLOB_CHUNK { data, eof }`. `attachment_id` — индекс вложения в сообщении (в API он же `AttachmentMeta.id`).
+`BLOB_REQUEST { message_id, attachment_id, offset, length }` → `BLOB_CHUNK { data, eof }`. `attachment_id` — индекс вложения в сообщении (в API он же `AttachmentMeta.id`). Сервер ограничивает один чанк 8 МиБ и возвращает `eof` при достижении конца вложения.
 
 ## Watch
 
-`WATCH` возвращает `EVENT` при наличии изменения после курсора или пустой `CHANGES`. Транспортный слой может повторять запрос для long-poll; в TCP-сессии сервер отвечает сразу.
+`WATCH { account_id, cursor, timeout_ms }` ждёт изменение до истечения таймаута (максимум 30 секунд). Если изменение появилось — приходит `EVENT`; если таймаут истёк — `CHANGES` с пустым списком и текущим курсором. Отдельный API `keepalive_frame(nonce)` отправляет `PING`; сервер отвечает `PONG` с тем же nonce.
 
 ## TLS
 

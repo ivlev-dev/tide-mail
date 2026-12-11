@@ -156,6 +156,46 @@ pub struct SetEmbeddingRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
+pub struct AclRequest {
+    pub account_id: String,
+    pub owner_account_id: String,
+    pub folder: String,
+    pub grantee: String,
+    pub permissions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
+pub struct AclListRequest {
+    pub account_id: String,
+    pub owner_account_id: String,
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
+pub struct AclEntry {
+    pub owner_account_id: String,
+    pub folder: String,
+    pub grantee: String,
+    pub permissions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
+pub struct AclListResponse {
+    pub entries: Vec<AclEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
+pub struct SharedListRequest {
+    pub account_id: String,
+    pub owner_account_id: String,
+    pub mailbox: String,
+    pub limit: u32,
+    pub offset: u32,
+    pub unread_only: bool,
+    pub include_deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]
 pub struct MailboxListRequest {
     pub account_id: String,
 }

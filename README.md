@@ -24,7 +24,7 @@ All-in-one почтовый сервер на Rust: SMTP с TLS/STARTTLS/implici
 - `tide-store` — один файл `mail.tide`, lane-sharded append-only log, `RWF_DSYNC`, восстановление, инвертированный индекс.
 - `tide-smtp` — sans-IO SMTP: парсер, состояние, reply, клиент.
 - `tide-sync` — sans-IO синхронизация: handshake, курсоры, pull/push/watch/blob.
-- `tide-server` — сервер на monoio: N io_uring-воркеров, SMTP, HTTP, sync, outbound-очередь.
+- `tide-server` — сервер на monoio: N io_uring-воркеров, SMTP/LMTP, HTTP, sync, outbound-очередь.
 
 ## Быстрый старт
 
@@ -104,12 +104,12 @@ docker compose up --build
 ## SMTP
 
 - Порты 25/465/587 (в примере 2525/4650/5870), LMTP, implicit TLS, STARTTLS, AUTH PLAIN/LOGIN.
-- ESMTP: SIZE, 8BITMIME, SMTPUTF8, PIPELINING, CHUNKING/BDAT, BINARYMIME, DSN, REQUIRETLS, FUTURERELEASE, DELIVERBY, BURL (HTTPS/IMAP).
+- ESMTP: SIZE, 8BITMIME, SMTPUTF8, CHUNKING/BDAT, BINARYMIME, DSN, REQUIRETLS, BURL (HTTPS/IMAP). `PIPELINING` только рекламируется; `FUTURERELEASE`/`DELIVERBY` сохраняются для outbound и не применяются к локальной доставке.
 - Trace-заголовки, IDNA, address literals, SSRF-защита BURL.
-- Входящие SPF/DKIM/DMARC/ARC/DKIM2, исходящие DKIM/ARC/DKIM2 + opportunistic TLS + MTA-STS + DANE.
+- Входящие SPF/DKIM/DMARC/ARC/DKIM2, исходящие DKIM/ARC/DKIM2 + opportunistic TLS + MTA-STS + DANE (fail-closed).
 - DMARC aggregate/failure reports с `pct` и external destination verification, TLS-RPT с успешными и неуспешными сессиями.
 - Входящие письма маршрутизируются локальным аккаунтам, парсятся и индексируются.
-- Submission с внешними получателями ставит письма в outbound-очередь (если `outbound_enabled`).
+- Submission с внешними получателями ставит письма в outbound-очередь (если `outbound_enabled`), сверяя envelope-from с аутентифицированным пользователем.
 
 ```python
 import smtplib
@@ -132,6 +132,7 @@ with smtplib.SMTP("127.0.0.1", 2525) as smtp:
 | Метод | Путь |
 |---|---|
 | POST | `/v1/auth/login` |
+| POST | `/v1/auth/refresh` |
 | POST | `/v1/auth/logout` |
 | POST | `/v1/mailboxes` |
 | POST | `/v1/messages/list` |
@@ -150,8 +151,9 @@ with smtplib.SMTP("127.0.0.1", 2525) as smtp:
 
 - superblock A/B с generation и CRC32C;
 - lane на аккаунт, каждый lane — свой io_uring-ring и writer-поток;
-- батч пишется одним `IORING_OP_WRITE` с `RWF_DSYNC`;
+- батч пишется одним `IORING_OP_WRITEV` с `RWF_DSYNC` (fallback — `pwritev2`);
 - footer батча — commit-запись, torn tail отбрасывается;
+- повреждение в середине lane не перезаписывается и даёт `Corrupt`;
 - разные аккаунты пишутся параллельно, внутри lane порядок сохраняется;
 - подтверждённая запись переживает `kill -9` и потерю питания.
 
@@ -198,19 +200,20 @@ E2E-тест (`crates/tide-server/tests/e2e.rs`) поднимает сервер
 ## Дополнительно
 
 - Снапшоты индекса: пишутся в index lane, загружаются при старте, replay идёт с checkpoint.
-- Group commit в lane, отдельный apply-поток, bulk-импорт, шардированные postings и параллельный поиск.
-- Online-компакция: `POST /v1/admin/compact` (нужен `admin_token`).
-- Outbound: MX-резолв, DKIM, opportunistic STARTTLS, персистентная очередь.
+- Group commit в lane, отдельный apply-поток (до 8 воркеров), bulk-импорт, 16 шардов postings и параллельный поиск.
+- Online-компакция: `POST /v1/admin/compact` (нужен `admin_token`), с fsync каталога и rollback при ошибке reopen.
+- Outbound: MX-резолв, DKIM, opportunistic STARTTLS, персистентная очередь и retry-state, MTA-STS/DANE.
 - Входящие SPF/DKIM/DMARC через `mail-auth` + `Authentication-Results`.
-- HTTP TLS (`http_tls`) и CORS.
-- `PUT_MESSAGE` через sync.
+- HTTP TLS (`http_tls`); CORS по умолчанию закрыт (`Access-Control-Allow-Origin: null`).
+- `PUT_MESSAGE` через sync, идемпотентный после рестарта.
 - Blob-store вложений, ClamAV/external antivirus, backup API, account-sharded индекс.
+- Rate limit, audit log и admin API.
 
 ## Roadmap
 
 - Векторный семантический поиск и эмбеддинги (секция в формате зарезервирована).
 - ACL на уровне папок и JMAP-совместимый шлюз.
-- (закрыто) Rate limit, audit log, virus-scan hook и шардирование postings.
+- Потоковая репликация lane-логов.
 
 ## Лицензия
 

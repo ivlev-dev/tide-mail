@@ -14,9 +14,11 @@ infected_folder = "Virus"
 
 - `async_scan = false` — письмо сканируется до ответа SMTP/API.
 - `async_scan = true` — входящее письмо сразу кладётся в `Quarantine`, SMTP отвечает `250`, фоновый поток сканирует:
-  - clean → `INBOX`;
-  - infected → `Virus`;
+  - clean → исходная папка (для писем из карантина), иначе `INBOX`;
+  - infected → `infected_folder`;
   - scanner error → остаётся в `Quarantine`.
+
+Очередь сканирования bounded (1024 задачи); при переполнении задача не ставится в очередь. Письма, уже лежащие в `Junk`, при clean-скане не переносятся в `INBOX`.
 
 Rescan существующих писем:
 
@@ -54,11 +56,17 @@ blob_dir = "./data/blobs"
 550 5.7.1 Message rejected by antivirus scanner
 ```
 
-Для API — `ErrorResponse` с сообщением сканера.
+Недоступность сканера — временная ошибка, а не отказ письма:
+
+- SMTP: `451 4.7.1 Antivirus scanner is temporarily unavailable`;
+- HTTP: `503` с сообщением сканера;
+- sync: `ERROR` с retryable-кодом `UNAVAILABLE`.
+
+`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; scan queue отслеживает `quarantine_folder` (по умолчанию `Quarantine`). При `async_scan` исходная папка письма восстанавливается после clean-скана, а не подменяется на `INBOX`.
 
 ## Ограничения
 
-- Карантин — папка, без UI release; письмо можно переместить вручную через API/IMAP-клиент.
-- Async scan использует in-memory очередь; после рестарта Quarantine пересканируется.
-- Нет проверки уже сохранённых писем и повторного scan при обновлении баз.
+- Карантин — папка, без UI release; письмо можно переместить вручную через API/sync-клиент.
+- Async scan использует in-memory очередь; после рестарта письма из `Quarantine` пересканируются.
+- Нет проверки уже сохранённых писем и повторного scan при обновлении баз (кроме `/v1/admin/rescan`).
 - External command — доверенная конфигурация администратора.

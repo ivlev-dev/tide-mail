@@ -7,12 +7,13 @@ use monoio::net::TcpListener;
 use silent_protocol::SilentProto;
 use tide_core::parse_message;
 use tide_proto::{
-    Account as ProtoAccount, AckResponse, AuthRequest, AuthResponse, DeleteRequest, ErrorResponse,
-    FlagsRequest, FolderCreateRequest, FolderDeleteRequest, FolderListRequest, FolderRenameRequest,
-    GetMessageRequest, GetMessageResponse, ListRequest, ListResponse, Mailbox, MailboxListRequest,
+    Account as ProtoAccount, AckResponse, AclEntry, AclListRequest, AclListResponse, AclRequest,
+    AuthRequest, AuthResponse, DeleteRequest, ErrorResponse, FlagsRequest, FolderCreateRequest,
+    FolderDeleteRequest, FolderListRequest, FolderRenameRequest, GetMessageRequest,
+    GetMessageResponse, ListRequest, ListResponse, Mailbox, MailboxListRequest,
     MailboxListResponse, MoveRequest, RefreshRequest, SearchHit as ProtoSearchHit, SearchRequest,
     SearchResponse, SendRequest, SendResponse, SendWithAttachmentsRequest, SetEmbeddingRequest,
-    SimilarRequest, flags_mode,
+    SharedListRequest, SimilarRequest, flags_mode,
 };
 use tide_store::{SearchQuery, StoreError};
 use uuid::Uuid;
@@ -556,7 +557,9 @@ async fn route(
                 let Some(message) = db.get_message(&message_id)? else {
                     return Ok(None);
                 };
-                if message.account_id != account_id {
+                if message.account_id != account_id
+                    && !db.can_read(&account_id, &message.account_id, &message.mailbox)
+                {
                     return Ok(None);
                 }
                 let Some(attachment) = message.attachments.get(index).cloned() else {
@@ -599,7 +602,7 @@ async fn route(
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?;
             let stats = app.db.account_stats(&account.id);
-            let mailboxes = app
+            let mut mailboxes = app
                 .db
                 .list_folders(&account.id)
                 .into_iter()
@@ -618,7 +621,23 @@ async fn route(
                         unread: mailbox.unread,
                     }
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            for (owner, folder) in app.db.shared_folders(&account.id) {
+                let stats = app.db.account_stats(&owner);
+                let mailbox = stats
+                    .mailboxes
+                    .get(&folder.name)
+                    .cloned()
+                    .unwrap_or_default();
+                mailboxes.push(Mailbox {
+                    id: format!("{}:{}", owner, folder.name.to_ascii_lowercase()),
+                    account_id: owner,
+                    name: folder.name,
+                    role: folder.role,
+                    total: mailbox.total,
+                    unread: mailbox.unread,
+                });
+            }
             send_proto(conn, 200, MailboxListResponse { mailboxes })
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))
@@ -706,6 +725,109 @@ async fn route(
             .await
             .map_err(|error| ApiError::internal(error.to_string()))
         }
+        ("POST", "/v1/folders/acl/set") => {
+            let request = AclRequest::decode(&request.body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            ensure_account(&account, &request.account_id)?;
+            if !app
+                .db
+                .can_manage(&account.id, &request.owner_account_id, &request.folder)
+            {
+                return Err(ApiError::forbidden("folder management is not allowed"));
+            }
+            if request.permissions & !7 != 0 {
+                return Err(ApiError::bad_request("invalid acl permissions"));
+            }
+            app.db
+                .set_acl(
+                    &request.owner_account_id,
+                    &request.folder,
+                    &request.grantee,
+                    request.permissions,
+                )
+                .await?;
+            send_proto(conn, 200, AckResponse { affected: 1 })
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))
+        }
+        ("POST", "/v1/folders/acl/list") => {
+            let request = AclListRequest::decode(&request.body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            ensure_account(&account, &request.account_id)?;
+            if !app
+                .db
+                .can_manage(&account.id, &request.owner_account_id, &request.folder)
+            {
+                return Err(ApiError::forbidden("folder management is not allowed"));
+            }
+            let entries = app
+                .db
+                .list_acls(&request.owner_account_id, &request.folder)
+                .into_iter()
+                .map(|(grantee, permissions)| AclEntry {
+                    owner_account_id: request.owner_account_id.clone(),
+                    folder: request.folder.clone(),
+                    grantee,
+                    permissions,
+                })
+                .collect();
+            send_proto(conn, 200, AclListResponse { entries })
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))
+        }
+        ("POST", "/v1/folders/acl/delete") => {
+            let request = AclRequest::decode(&request.body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            ensure_account(&account, &request.account_id)?;
+            if !app
+                .db
+                .can_manage(&account.id, &request.owner_account_id, &request.folder)
+            {
+                return Err(ApiError::forbidden("folder management is not allowed"));
+            }
+            app.db
+                .remove_acl(&request.owner_account_id, &request.folder, &request.grantee)
+                .await?;
+            send_proto(conn, 200, AckResponse { affected: 1 })
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))
+        }
+        ("POST", "/v1/shared/messages/list") => {
+            let request = SharedListRequest::decode(&request.body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            ensure_account(&account, &request.account_id)?;
+            if !app
+                .db
+                .can_read(&account.id, &request.owner_account_id, &request.mailbox)
+            {
+                return Err(ApiError::forbidden("folder read access is not allowed"));
+            }
+            let mut query = SearchQuery::new()
+                .account(request.owner_account_id.clone())
+                .mailbox(request.mailbox.clone())
+                .limit(request.limit.clamp(1, 500) as usize)
+                .offset(request.offset as usize)
+                .include_deleted(request.include_deleted);
+            if request.unread_only {
+                query = query.flags_excluded(tide_core::flags::SEEN);
+            }
+            let (hits, total) = app.db.search_page(&query);
+            let messages = hits
+                .iter()
+                .filter_map(|hit| app.db.get_message_meta(&hit.id))
+                .map(|meta| doc_meta_to_proto(&meta))
+                .collect::<Vec<_>>();
+            send_proto(
+                conn,
+                200,
+                ListResponse {
+                    messages,
+                    total: total as u64,
+                },
+            )
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))
+        }
         ("POST", "/v1/messages/list") => {
             let request = ListRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -751,9 +873,10 @@ async fn route(
             let account_id = account.id.clone();
             let fetched = monoio::spawn_blocking(move || {
                 let message = db.render_message(&id)?;
-                Ok::<_, tide_store::StoreError>(
-                    message.filter(|message| message.account_id == account_id),
-                )
+                Ok::<_, tide_store::StoreError>(message.filter(|message| {
+                    message.account_id == account_id
+                        || db.can_read(&account_id, &message.account_id, &message.mailbox)
+                }))
             })
             .await;
             let message = match fetched {
@@ -887,7 +1010,11 @@ async fn route(
                 let Some(meta) = app.db.get_message_meta(&id) else {
                     continue;
                 };
-                if meta.account_id != account.id {
+                if meta.account_id != account.id
+                    && !app
+                        .db
+                        .can_write(&account.id, &meta.account_id, &meta.mailbox)
+                {
                     continue;
                 }
                 let flags = match request.mode {
@@ -912,7 +1039,11 @@ async fn route(
             let mut affected = 0u64;
             for id in request.ids {
                 if let Some(meta) = app.db.get_message_meta(&id) {
-                    if meta.account_id == account.id {
+                    if meta.account_id == account.id
+                        || app
+                            .db
+                            .can_write(&account.id, &meta.account_id, &meta.mailbox)
+                    {
                         app.db.delete_message(&id).await?;
                         affected += 1;
                     }
@@ -929,9 +1060,13 @@ async fn route(
             let mut affected = 0u64;
             for id in request.ids {
                 if let Some(meta) = app.db.get_message_meta(&id) {
-                    if meta.account_id == account.id {
+                    if meta.account_id == account.id
+                        || app
+                            .db
+                            .can_write(&account.id, &meta.account_id, &meta.mailbox)
+                    {
                         app.db
-                            .move_message(&id, &account.id, &request.mailbox)
+                            .move_message(&id, &meta.account_id, &request.mailbox)
                             .await?;
                         affected += 1;
                     }

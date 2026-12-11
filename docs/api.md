@@ -1,6 +1,6 @@
 # REST API
 
-HTTP/1.1, тела запросов и ответов — SilentProto (`application/silent`). JSON используется только для `/health`.
+HTTP/1.1, тела запросов и ответов — SilentProto (`application/silent`). JSON используется для `/health` и `/ready`.
 
 ## Аутентификация
 
@@ -26,14 +26,16 @@ AuthResponse { token, refresh_token?, expires_at, account }
 Authorization: Bearer <token>
 ```
 
-`POST /v1/auth/logout` отзывает токен. Токены живут в памяти процесса и сбрасываются при рестарте.
+`POST /v1/auth/refresh` принимает `RefreshRequest { refresh_token }` и возвращает новый `AuthResponse`. Refresh-токен живёт 30 дней и одноразовый: при использовании он заменяется новым. `POST /v1/auth/logout` отзывает все токены и refresh-токены аккаунта. Токены хранятся в памяти процесса и сбрасываются при рестарте.
 
 ## Эндпоинты
 
 | Метод | Путь | Тело | Ответ |
 |---|---|---|---|
 | GET | `/health` | — | JSON |
+| GET | `/ready` | — | JSON |
 | POST | `/v1/auth/login` | `AuthRequest` | `AuthResponse` |
+| POST | `/v1/auth/refresh` | `RefreshRequest` | `AuthResponse` |
 | POST | `/v1/auth/logout` | — | `AckResponse` |
 | POST | `/v1/mailboxes` | `MailboxListRequest` | `MailboxListResponse` |
 | POST | `/v1/folders/list` | `FolderListRequest` | `MailboxListResponse` |
@@ -75,9 +77,15 @@ SearchRequest {
 }
 ```
 
-`SearchResponse` содержит `hits: Vec<SearchHit>`, `total`, `took_micros`. `SearchHit` = `MessageMeta` + `score` + `snippet`.
+`SearchResponse` содержит `hits: Vec<SearchHit>`, `total`, `took_micros`. `SearchHit` = `MessageMeta` + `score` + `snippet`. `total` — общее число совпадений до пагинации, а не длина `hits`.
 
-Поиск идёт по in-memory индексу, без обращения к диску. Поддерживаются AND-термы, поля, фильтры аккаунта/папки/флагов.
+Поиск идёт по in-memory индексу, без обращения к диску. Поддерживаются AND-термы, поля, фильтры аккаунта/папки/`include_deleted`; на уровне `tide-store::SearchQuery` также доступны `flags_required`, `flags_excluded`, `date_from`, `date_to`.
+
+`POST /v1/messages/list` учитывает `unread_only` и возвращает `total` по выбранной папке (или по аккаунту). Неизвестный `flags` mode в `/v1/messages/flags` даёт `400`.
+
+## Тело запроса
+
+Поддерживаются `Content-Length` и `Transfer-Encoding: chunked`. Тело больше 64 МиБ (и для chunked, и для известной длины) отклоняется с `413 Payload Too Large`.
 
 ## Ошибки
 
@@ -85,7 +93,7 @@ SearchRequest {
 ErrorResponse { code, message, retryable }
 ```
 
-HTTP-статус совпадает с `code` для типовых ошибок: 400, 401, 404, 500, 503.
+HTTP-статус совпадает с `code` для типовых ошибок: 400, 401, 404, 413, 429, 500, 503.
 
 ## Пример клиента
 
@@ -118,7 +126,15 @@ let body = login.encode()?;
 
 `GET /v1/attachments/...` отдаёт raw bytes с `Content-Type` и `Content-Disposition`. `attachment_id` — индекс в `Message.attachments` (он же `AttachmentMeta.id`). Лимит загрузки — 64 МиБ.
 
+## Отправка
+
+`POST /v1/send` и `/v1/send/attachments` проверяют, что `envelope_from` совпадает с аутентифицированным пользователем. Внешние получатели не отбрасываются молча: при выключенном `outbound_enabled` запрос завершается ошибкой, а не частичной отправкой.
+
 ## CORS и TLS
 
-- CORS включён: `Access-Control-Allow-Origin: *`, `OPTIONS` возвращает 204.
+- CORS по умолчанию закрыт: `Access-Control-Allow-Origin: null`. Чтобы разрешить конкретные Origin, задайте `server.cors_allowed_origins`; `cors_allow_any = true` включает `*`. `OPTIONS` возвращает 204.
 - `http_tls = true` включает HTTPS на `http_addr` с тем же сертификатом, что SMTP/sync.
+
+## Админ-API
+
+`POST /v1/admin/snapshot`, `/compact`, `/backup`, `/gc-blobs`, `/rescan` требуют `X-Admin-Token`. Если `admin_token` не задан, админ-API отключён. `/rescan` доступен только при `antivirus.async_scan`; `/backup` требует `server.backup_dir`.

@@ -145,10 +145,12 @@ struct Snapshot {
     changes: HashMap<String, Vec<ChangeEntry>>,
     folders: HashMap<String, BTreeMap<String, Folder>>,
     blob_refs: HashMap<String, String>,
+    #[serde(default)]
+    acls: HashMap<String, u64>,
     lanes: Vec<LanePosition>,
 }
 
-const SNAPSHOT_VERSION: u32 = 6;
+const SNAPSHOT_VERSION: u32 = 7;
 const SNAPSHOT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -197,6 +199,7 @@ struct ApplyContext {
     changes: Arc<DashMap<String, Vec<ChangeEntry>>>,
     folders: Arc<RwLock<HashMap<String, BTreeMap<String, Folder>>>>,
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
+    acls: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 struct ApplyJob {
@@ -319,6 +322,7 @@ struct DbInner {
     changes: Arc<DashMap<String, Vec<ChangeEntry>>>,
     folders: Arc<RwLock<HashMap<String, BTreeMap<String, Folder>>>>,
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
+    acls: Arc<RwLock<HashMap<String, u64>>>,
     blobs: Arc<BlobStore>,
     stats_cache: Arc<RwLock<HashMap<String, (u64, AccountStats)>>>,
     apply: ApplyHandle,
@@ -348,6 +352,21 @@ struct MovePayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct EmbeddingRecord {
     values: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct AclRecord {
+    permissions: u64,
+}
+
+pub mod acl {
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const MANAGE: u64 = 4;
+}
+
+fn acl_key(owner: &str, folder: &str, grantee: &str) -> String {
+    format!("{owner}\u{0}{folder}\u{0}{grantee}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]
@@ -439,16 +458,19 @@ impl Db {
             })
             .unwrap_or_default();
 
-        let (index, mut catalog, mut changes, mut folders, mut blob_refs) = match snapshot {
+        let (index, mut catalog, mut changes, mut folders, mut blob_refs, mut acls) = match snapshot
+        {
             Some(snapshot) => (
                 ShardedIndex::from_snapshot(snapshot.index),
                 snapshot.catalog,
                 snapshot.changes,
                 snapshot.folders,
                 snapshot.blob_refs,
+                snapshot.acls,
             ),
             None => (
                 ShardedIndex::new(16),
+                HashMap::new(),
                 HashMap::new(),
                 HashMap::new(),
                 HashMap::new(),
@@ -505,6 +527,7 @@ impl Db {
                             &mut changes,
                             &mut folders,
                             &mut blob_refs,
+                            &mut acls,
                         )?;
                     }
                     offset += batch.total_len;
@@ -546,6 +569,7 @@ impl Db {
         let changes = Arc::new(DashMap::from_iter(changes));
         let folders = Arc::new(RwLock::new(folders));
         let blob_refs = Arc::new(RwLock::new(blob_refs));
+        let acls = Arc::new(RwLock::new(acls));
         let apply = spawn_apply_worker(
             ApplyContext {
                 index: Arc::clone(&index),
@@ -553,6 +577,7 @@ impl Db {
                 changes: Arc::clone(&changes),
                 folders: Arc::clone(&folders),
                 blob_refs: Arc::clone(&blob_refs),
+                acls: Arc::clone(&acls),
             },
             lane_seqs,
         );
@@ -568,6 +593,7 @@ impl Db {
             changes,
             folders,
             blob_refs,
+            acls,
             blobs,
             stats_cache: Arc::new(RwLock::new(HashMap::new())),
             apply,
@@ -1060,6 +1086,111 @@ impl Db {
             .unwrap_or_default()
     }
 
+    pub fn shared_folders(&self, account_id: &str) -> Vec<(String, Folder)> {
+        let inner = self.state();
+        let acls = inner.acls.read();
+        let folders = inner.folders.read();
+        let mut shared = Vec::new();
+        for (key, permissions) in acls.iter() {
+            if permissions & acl::READ == 0 {
+                continue;
+            }
+            let mut parts = key.split('\u{0}');
+            let Some(owner) = parts.next() else {
+                continue;
+            };
+            let Some(folder) = parts.next() else {
+                continue;
+            };
+            let Some(grantee) = parts.next() else {
+                continue;
+            };
+            if grantee != account_id {
+                continue;
+            }
+            if let Some(folder) = folders.get(owner).and_then(|map| map.get(folder)) {
+                shared.push((owner.to_string(), folder.clone()));
+            }
+        }
+        shared
+    }
+
+    pub fn acl_permissions(&self, owner: &str, folder: &str, grantee: &str) -> u64 {
+        self.state()
+            .acls
+            .read()
+            .get(&acl_key(owner, folder, grantee))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn can_read(&self, account_id: &str, owner: &str, folder: &str) -> bool {
+        account_id == owner || self.acl_permissions(owner, folder, account_id) & acl::READ != 0
+    }
+
+    pub fn can_write(&self, account_id: &str, owner: &str, folder: &str) -> bool {
+        account_id == owner || self.acl_permissions(owner, folder, account_id) & acl::WRITE != 0
+    }
+
+    pub fn can_manage(&self, account_id: &str, owner: &str, folder: &str) -> bool {
+        account_id == owner || self.acl_permissions(owner, folder, account_id) & acl::MANAGE != 0
+    }
+
+    pub async fn set_acl(
+        &self,
+        owner: &str,
+        folder: &str,
+        grantee: &str,
+        permissions: u64,
+    ) -> Result<Receipt, StoreError> {
+        let _gate = self.gate.read().await;
+        if !self
+            .state()
+            .folders
+            .read()
+            .get(owner)
+            .is_some_and(|folders| folders.contains_key(folder))
+        {
+            return Err(StoreError::NotFound(format!("folder {folder}")));
+        }
+        let lane = self.lane_for_account(owner);
+        let payload = bincode::serialize(&AclRecord { permissions })
+            .map_err(|error| StoreError::Internal(format!("acl encode: {error}")))?;
+        self.commit_lane_locked(
+            lane,
+            NewBatch::single(Record::new(
+                KIND_META,
+                format!("acl:{}", acl_key(owner, folder, grantee)),
+                payload,
+            )),
+            vec![None],
+            true,
+        )
+        .await
+    }
+
+    pub async fn remove_acl(
+        &self,
+        owner: &str,
+        folder: &str,
+        grantee: &str,
+    ) -> Result<Receipt, StoreError> {
+        self.set_acl(owner, folder, grantee, 0).await
+    }
+
+    pub fn list_acls(&self, owner: &str, folder: &str) -> Vec<(String, u64)> {
+        let prefix = format!("{owner}\u{0}{folder}\u{0}");
+        self.state()
+            .acls
+            .read()
+            .iter()
+            .filter_map(|(key, permissions)| {
+                key.strip_prefix(&prefix)
+                    .map(|grantee| (grantee.to_string(), *permissions))
+            })
+            .collect()
+    }
+
     pub async fn ensure_default_folders(&self, account_id: &str) -> Result<(), StoreError> {
         let missing = {
             let state = self.state();
@@ -1441,6 +1572,7 @@ impl Db {
                 .collect(),
             folders: self.state().folders.read().clone(),
             blob_refs: self.state().blob_refs.read().clone(),
+            acls: self.state().acls.read().clone(),
             lanes: positions.clone(),
         };
         let bytes = encode_snapshot(snapshot).await?;
@@ -1590,6 +1722,21 @@ impl Db {
                         )),
                     )
                     .await?;
+            }
+        }
+        let acls = old.acls.read().clone();
+        for (key, permissions) in acls {
+            let mut parts = key.split('\u{0}');
+            let (Some(owner), Some(folder), Some(grantee)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            new_db.set_acl(owner, folder, grantee, permissions).await?;
+        }
+        for id in old.index.ids() {
+            if let Some(embedding) = old.index.embedding(&id) {
+                new_db.set_embedding(&id, embedding).await?;
             }
         }
         new_db.flush().await?;
@@ -1764,6 +1911,7 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
     }
     let mut folders = context.folders.write();
     let mut blob_refs = context.blob_refs.write();
+    let mut acls = context.acls.write();
     for (record_index, record) in job.batch.records.iter().enumerate() {
         match record.kind {
             KIND_MESSAGE => {
@@ -1816,6 +1964,9 @@ fn apply_job(context: &ApplyContext, job: &ApplyJob) -> Result<(), StoreError> {
                     entry.mailbox = payload.mailbox.clone();
                     push_change(&context.changes, entry);
                 }
+            }
+            KIND_META if record.key.starts_with("acl:") => {
+                apply_acl(&mut acls, &record.key, &record.payload);
             }
             KIND_META if record.key.starts_with("embedding:") => {
                 if let Some(id) = record.key.strip_prefix("embedding:") {
@@ -2015,6 +2166,7 @@ fn apply_batch_to_maps(
     changes: &mut HashMap<String, Vec<ChangeEntry>>,
     folders: &mut HashMap<String, BTreeMap<String, Folder>>,
     blob_refs: &mut HashMap<String, String>,
+    acls: &mut HashMap<String, u64>,
 ) -> Result<(), StoreError> {
     let seq = batch.seq;
     for (record_index, record) in batch.records.iter().enumerate() {
@@ -2063,6 +2215,9 @@ fn apply_batch_to_maps(
                     push_change_map(changes, entry);
                 }
             }
+            KIND_META if record.key.starts_with("acl:") => {
+                apply_acl(&mut *acls, &record.key, &record.payload);
+            }
             KIND_META if record.key.starts_with("embedding:") => {
                 if let Some(id) = record.key.strip_prefix("embedding:") {
                     if let Ok(record) = bincode::deserialize::<EmbeddingRecord>(&record.payload) {
@@ -2095,6 +2250,20 @@ fn apply_folder(folders: &mut HashMap<String, BTreeMap<String, Folder>>, folder:
         entry.remove(&folder.name);
     } else {
         entry.insert(folder.name.clone(), folder.to_folder());
+    }
+}
+
+fn apply_acl(acls: &mut HashMap<String, u64>, key: &str, payload: &[u8]) {
+    let Some(key) = key.strip_prefix("acl:") else {
+        return;
+    };
+    let Ok(record) = bincode::deserialize::<AclRecord>(payload) else {
+        return;
+    };
+    if record.permissions == 0 {
+        acls.remove(key);
+    } else {
+        acls.insert(key.to_string(), record.permissions);
     }
 }
 
@@ -2265,6 +2434,41 @@ mod tests {
         let hits = db.search(&SearchQuery::new().account("alice").similarity(&[1.0, 0.0]));
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "1");
+    }
+
+    #[test]
+    fn folder_acl_survives_reopen_and_compaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        futures::executor::block_on(db.create_folder("alice", "Shared")).unwrap();
+        futures::executor::block_on(db.set_acl("alice", "Shared", "bob", acl::READ | acl::WRITE))
+            .unwrap();
+        assert!(db.can_read("bob", "alice", "Shared"));
+        assert!(db.can_write("bob", "alice", "Shared"));
+        assert!(!db.can_manage("bob", "alice", "Shared"));
+        assert_eq!(db.shared_folders("bob").len(), 1);
+        futures::executor::block_on(db.compact()).unwrap();
+        assert!(db.can_read("bob", "alice", "Shared"));
+        drop(db);
+
+        let db = Db::open(&path, options()).unwrap();
+        assert!(db.can_read("bob", "alice", "Shared"));
+        futures::executor::block_on(db.remove_acl("alice", "Shared", "bob")).unwrap();
+        assert!(!db.can_read("bob", "alice", "Shared"));
+    }
+
+    #[test]
+    fn compaction_preserves_embeddings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Hello", "world"))
+            .unwrap();
+        futures::executor::block_on(db.set_embedding("1", vec![1.0, 0.0])).unwrap();
+        futures::executor::block_on(db.compact()).unwrap();
+        let hits = db.search(&SearchQuery::new().account("alice").similarity(&[1.0, 0.0]));
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]
