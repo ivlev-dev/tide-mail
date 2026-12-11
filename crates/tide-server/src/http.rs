@@ -653,7 +653,7 @@ async fn route(
             let id = request.id.clone();
             let account_id = account.id.clone();
             let fetched = monoio::spawn_blocking(move || {
-                let message = db.get_message(&id)?;
+                let message = db.render_message(&id)?;
                 Ok::<_, tide_store::StoreError>(
                     message.filter(|message| message.account_id == account_id),
                 )

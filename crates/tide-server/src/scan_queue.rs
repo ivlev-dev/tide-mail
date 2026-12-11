@@ -74,7 +74,7 @@ impl ScanQueue {
 }
 
 fn process(db: &Db, scanner: &VirusScanner, infected: &str, task: ScanTask) {
-    let Ok(Some(message)) = db.get_message(&task.message_id) else {
+    let Ok(Some(message)) = db.render_message(&task.message_id) else {
         return;
     };
     match scanner.scan(&message.raw) {

@@ -438,15 +438,19 @@ mod tests {
     fn repeated_put_is_idempotent_across_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mail.tide");
-        let first = backend(&path)
+        let first_backend = backend(&path);
+        let first = first_backend
             .push("alice", "txn1", vec![put("m1")])
             .unwrap();
         assert_eq!(first.applied, 1);
-        let second = backend(&path)
+        drop(first_backend);
+        let second_backend = backend(&path);
+        let second = second_backend
             .push("alice", "txn1", vec![put("m1")])
             .unwrap();
         assert_eq!(second.applied, 1);
         assert!(second.rejected.is_empty());
+        drop(second_backend);
         let db = Db::open(&path, StoreOptions::default()).unwrap();
         assert_eq!(db.index_size(), 1);
     }

@@ -663,6 +663,9 @@ impl Db {
                 references.push((index, blob_id));
             }
         }
+        if !references.is_empty() {
+            message.raw.clear();
+        }
         records.push(Record::message(
             message_id.clone(),
             encode_message(&message)?,
@@ -963,6 +966,26 @@ impl Db {
 
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, StoreError> {
         Self::get_message_inner(&self.state(), id)
+    }
+
+    pub fn render_message(&self, id: &str) -> Result<Option<Message>, StoreError> {
+        let inner = self.state();
+        let Some(mut message) = Self::get_message_inner(&inner, id)? else {
+            return Ok(None);
+        };
+        for index in 0..message.attachments.len() {
+            if message.attachments[index].data.is_empty() {
+                let key = format!("{id}:{index}");
+                let blob_id = inner.blob_refs.read().get(&key).cloned();
+                if let Some(blob_id) = blob_id {
+                    message.attachments[index].data = inner.blobs.get(&blob_id)?;
+                }
+            }
+        }
+        if message.raw.is_empty() {
+            message.raw = tide_core::render_raw(&message);
+        }
+        Ok(Some(message))
     }
 
     fn get_message_inner(inner: &DbInner, id: &str) -> Result<Option<Message>, StoreError> {
@@ -2260,6 +2283,10 @@ mod tests {
                 .data
                 .is_empty()
         );
+        assert!(db.get_message("blob1").unwrap().unwrap().raw.is_empty());
+        let rendered = db.render_message("blob1").unwrap().unwrap();
+        assert_eq!(rendered.attachments[0].data, b"hello");
+        assert!(String::from_utf8_lossy(&rendered.raw).contains("aGVsbG8="));
         drop(db);
         let db = Db::open(&path, options()).unwrap();
         assert_eq!(

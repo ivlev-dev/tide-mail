@@ -1,6 +1,8 @@
 pub mod mime;
+pub mod render;
 
 pub use mime::{MimeError, parse_message};
+pub use render::render_raw;
 
 use serde::{Deserialize, Serialize};
 use silent_protocol::SilentProto;
