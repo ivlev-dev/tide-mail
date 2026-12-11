@@ -49,26 +49,34 @@ impl SyncBackend for StoreSyncBackend {
         account_id: &str,
         cursor: Cursor,
         limit: u32,
-        _mailbox: Option<&str>,
-        _include_deleted: bool,
-        _include_bodies: bool,
+        mailbox: Option<&str>,
+        include_deleted: bool,
+        include_bodies: bool,
     ) -> Result<SyncChanges, SyncError> {
         let page = self.db.sync_changes(account_id, cursor.seq, limit);
         let changes = page
             .entries
             .iter()
             .filter(|entry| {
-                if !_include_deleted && entry.deleted {
+                if !include_deleted && entry.deleted {
                     return false;
                 }
-                if let Some(mailbox) = _mailbox {
+                if let Some(mailbox) = mailbox {
                     if entry.mailbox != mailbox {
                         return false;
                     }
                 }
                 true
             })
-            .map(change_to_sync)
+            .map(|entry| {
+                let mut change = change_to_sync(entry);
+                if include_bodies && !entry.deleted {
+                    if let Ok(Some(message)) = self.db.render_message(&entry.message_id) {
+                        change.payload = message.raw;
+                    }
+                }
+                change
+            })
             .collect();
         Ok(SyncChanges {
             next_cursor: Cursor {
@@ -252,6 +260,7 @@ impl SyncBackend for StoreSyncBackend {
         if offset > size {
             return Err(SyncError::Backend("offset out of range".into()));
         }
+        let length = length.min(8 * 1024 * 1024);
         let end = offset.saturating_add(u64::from(length)).min(size);
         let data = self
             .db

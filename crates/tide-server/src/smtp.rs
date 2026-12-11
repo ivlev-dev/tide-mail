@@ -235,16 +235,34 @@ async fn handle_connection(
                 Action::Deliver { envelope, data } => {
                     let helo = session.helo().unwrap_or("unknown").to_string();
                     let max_hops = session.config().max_hops;
+                    let authenticated = session.authenticated_user().map(str::to_string);
                     if lmtp {
-                        let replies =
-                            deliver_lmtp(&app, submission, peer, helo, envelope, data, max_hops)
-                                .await;
+                        let replies = deliver_lmtp(
+                            &app,
+                            submission,
+                            peer,
+                            helo,
+                            envelope,
+                            data,
+                            max_hops,
+                            authenticated.as_deref(),
+                        )
+                        .await;
                         for reply in replies {
                             conn.write_all(&reply.to_wire()).await?;
                         }
                     } else {
-                        let reply =
-                            deliver(&app, submission, peer, helo, envelope, data, max_hops).await;
+                        let reply = deliver(
+                            &app,
+                            submission,
+                            peer,
+                            helo,
+                            envelope,
+                            data,
+                            max_hops,
+                            authenticated.as_deref(),
+                        )
+                        .await;
                         conn.write_all(&reply.to_wire()).await?;
                     }
                 }
@@ -281,7 +299,7 @@ fn add_trace_headers(
     let date = mail_parser::DateTime::from_timestamp(crate::auth::now_millis() / 1000).to_rfc822();
     let clean = |value: &str| value.replace(['\r', '\n'], " ");
     let header = format!(
-        "Received: from {} ([{}]) by {} with ESMTP id {} for <{}>; {}\r\n         Return-Path: <{}>\r\n         Delivered-To: {}\r\n",
+        "Received: from {} ([{}]) by {} with ESMTP id {} for <{}>; {}\r\nReturn-Path: <{}>\r\nDelivered-To: {}\r\n",
         clean(helo),
         peer,
         clean(hostname),
@@ -766,6 +784,7 @@ async fn deliver_lmtp(
     envelope: tide_smtp::Envelope,
     data: Vec<u8>,
     max_hops: usize,
+    authenticated: Option<&str>,
 ) -> Vec<tide_smtp::Reply> {
     let mut replies = Vec::new();
     for recipient in &envelope.to {
@@ -786,6 +805,7 @@ async fn deliver_lmtp(
                 one,
                 data.clone(),
                 max_hops,
+                authenticated,
             )
             .await,
         );
@@ -801,7 +821,18 @@ async fn deliver(
     envelope: tide_smtp::Envelope,
     mut data: Vec<u8>,
     max_hops: usize,
+    authenticated: Option<&str>,
 ) -> tide_smtp::Reply {
+    if submission {
+        if let Some(authenticated) = authenticated {
+            if !envelope.from.eq_ignore_ascii_case(authenticated) {
+                return tide_smtp::Reply::new(
+                    550,
+                    "5.7.1 Envelope sender does not match authenticated user",
+                );
+            }
+        }
+    }
     let mut spf_fail = false;
     let mut dkim_fail = false;
     let mut dmarc_fail = false;
