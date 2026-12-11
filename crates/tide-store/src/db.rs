@@ -592,20 +592,22 @@ impl Db {
     }
 
     pub fn stats(&self) -> StoreStats {
+        let inner = self.state();
         StoreStats {
-            path: self.state().path.clone(),
-            generation: self.state().generation.load(Ordering::Relaxed),
-            data_lanes: self.state().superblock.data_lanes,
-            lane_capacity: self.state().superblock.lane_capacity,
-            messages: self.state().index.len(),
+            path: inner.path.clone(),
+            generation: inner.generation.load(Ordering::Relaxed),
+            data_lanes: inner.superblock.data_lanes,
+            lane_capacity: inner.superblock.lane_capacity,
+            messages: inner.index.len(),
         }
     }
 
     pub fn lane_for_account(&self, account_id: &str) -> LaneWriter {
-        let data_lanes = self.state().superblock.data_lanes;
+        let inner = self.state();
+        let data_lanes = inner.superblock.data_lanes;
         let slot = (fnv1a(account_id.as_bytes()) % u64::from(data_lanes)) as u16;
         let lane_id = FIRST_DATA_LANE + slot;
-        self.state().lanes[lane_id as usize].clone()
+        inner.lanes[lane_id as usize].clone()
     }
 
     pub async fn append_message(&self, message: Message) -> Result<Receipt, StoreError> {
@@ -687,7 +689,8 @@ impl Db {
         message_id: &str,
         attachment_id: usize,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        let Some(message) = self.get_message(message_id)? else {
+        let inner = self.state();
+        let Some(message) = Self::get_message_inner(&inner, message_id)? else {
             return Ok(None);
         };
         let Some(attachment) = message.attachments.get(attachment_id) else {
@@ -697,11 +700,11 @@ impl Db {
             return Ok(Some(attachment.data.clone()));
         }
         let key = format!("{message_id}:{attachment_id}");
-        let blob_id = self.state().blob_refs.read().get(&key).cloned();
+        let blob_id = inner.blob_refs.read().get(&key).cloned();
         let Some(blob_id) = blob_id else {
             return Ok(None);
         };
-        Ok(Some(self.state().blobs.get(&blob_id)?))
+        Ok(Some(inner.blobs.get(&blob_id)?))
     }
 
     pub fn get_attachment_size(
@@ -709,16 +712,19 @@ impl Db {
         message_id: &str,
         attachment_id: usize,
     ) -> Result<Option<u64>, StoreError> {
+        let inner = self.state();
         let key = format!("{message_id}:{attachment_id}");
-        if let Some(blob_id) = self.state().blob_refs.read().get(&key).cloned() {
-            return Ok(Some(self.state().blobs.size(&blob_id)?));
+        if let Some(blob_id) = inner.blob_refs.read().get(&key).cloned() {
+            return Ok(Some(inner.blobs.size(&blob_id)?));
         }
-        Ok(self.get_message(message_id)?.and_then(|message| {
-            message
-                .attachments
-                .get(attachment_id)
-                .map(|a| a.data.len() as u64)
-        }))
+        Ok(
+            Self::get_message_inner(&inner, message_id)?.and_then(|message| {
+                message
+                    .attachments
+                    .get(attachment_id)
+                    .map(|attachment| attachment.data.len() as u64)
+            }),
+        )
     }
 
     pub fn get_attachment_range(
@@ -728,13 +734,12 @@ impl Db {
         offset: u64,
         length: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        let inner = self.state();
         let key = format!("{message_id}:{attachment_id}");
-        if let Some(blob_id) = self.state().blob_refs.read().get(&key).cloned() {
-            return Ok(Some(
-                self.state().blobs.get_range(&blob_id, offset, length)?,
-            ));
+        if let Some(blob_id) = inner.blob_refs.read().get(&key).cloned() {
+            return Ok(Some(inner.blobs.get_range(&blob_id, offset, length)?));
         }
-        let Some(message) = self.get_message(message_id)? else {
+        let Some(message) = Self::get_message_inner(&inner, message_id)? else {
             return Ok(None);
         };
         let Some(attachment) = message.attachments.get(attachment_id) else {
@@ -957,7 +962,11 @@ impl Db {
     }
 
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, StoreError> {
-        let location = match self.state().catalog.get(id).map(|entry| *entry) {
+        Self::get_message_inner(&self.state(), id)
+    }
+
+    fn get_message_inner(inner: &DbInner, id: &str) -> Result<Option<Message>, StoreError> {
+        let location = match inner.catalog.get(id).map(|entry| *entry) {
             Some(location) => location,
             None => return Ok(None),
         };
@@ -968,12 +977,12 @@ impl Db {
         let end = start
             .checked_add(length)
             .ok_or_else(|| StoreError::corrupt("batch end overflow"))?;
-        if end > self.state().mmap.len() {
+        if end > inner.mmap.len() {
             return Err(StoreError::corrupt("batch outside mmap"));
         }
-        let record = decode_record_at(&self.state().mmap[start..end], location.record_index)?;
+        let record = decode_record_at(&inner.mmap[start..end], location.record_index)?;
         let mut message = Message::decode(&record.payload)?;
-        if let Some(meta) = self.state().index.get_meta(id) {
+        if let Some(meta) = inner.index.get_meta(id) {
             message.flags = meta.flags;
             message.account_id = meta.account_id;
             message.mailbox = meta.mailbox;
@@ -1478,11 +1487,20 @@ impl Db {
         let ids = old.index.ids();
         let mut pending = Vec::new();
         for id in ids {
-            if let Some(mut message) = self.get_message(&id)? {
+            if let Some(mut message) = Self::get_message_inner(&old, &id)? {
                 for index in 0..message.attachments.len() {
                     if message.attachments[index].data.is_empty() {
-                        if let Ok(Some(data)) = self.get_attachment(&id, index).await {
-                            message.attachments[index].data = data;
+                        let key = format!("{id}:{index}");
+                        let has_ref = old.blob_refs.read().contains_key(&key);
+                        match self.get_attachment(&id, index).await {
+                            Ok(Some(data)) => message.attachments[index].data = data,
+                            Ok(None) if !has_ref => {}
+                            Ok(None) => {
+                                return Err(StoreError::Internal(format!(
+                                    "missing blob {key} during compaction"
+                                )));
+                            }
+                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -1515,10 +1533,23 @@ impl Db {
         }
         new_db.flush().await?;
         drop(new_db);
+        let rollback = path.with_file_name(format!("{file_name}.rollback"));
+        let _ = std::fs::remove_file(&rollback);
+        std::fs::hard_link(&path, &rollback)?;
         std::fs::rename(&temp, &path)?;
-        let reopened = Db::open(&path, old.options.clone())?;
-        let new_inner = reopened.state();
-        self.inner.store(new_inner);
+        sync_parent_dir(&path)?;
+        match Db::open(&path, old.options.clone()) {
+            Ok(reopened) => {
+                let new_inner = reopened.state();
+                self.inner.store(new_inner);
+                let _ = std::fs::remove_file(&rollback);
+            }
+            Err(error) => {
+                std::fs::rename(&rollback, &path)?;
+                sync_parent_dir(&path)?;
+                return Err(error);
+            }
+        }
         drop(old);
         Ok(self.stats())
     }
@@ -1815,6 +1846,17 @@ fn load_snapshot(batches: &[DecodedBatch]) -> Result<Option<Snapshot>, StoreErro
     Ok(None)
 }
 
+fn sync_parent_dir(path: &Path) -> Result<(), StoreError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 fn initialize_file(file: &File, options: &StoreOptions) -> Result<(), StoreError> {
     let data_lanes = options.data_lanes;
     let lane_count = data_lanes
@@ -1890,14 +1932,25 @@ fn read_lane_header(
 ) -> Result<LaneHeader, StoreError> {
     let mut bytes = [0u8; LANE_HEADER_SIZE as usize];
     file.read_exact_at(&mut bytes, base)?;
-    let header = LaneHeader::decode(&bytes).unwrap_or(LaneHeader {
-        lane_id,
-        capacity: superblock.lane_capacity,
-        head: data_start,
-        seq: 1,
-        checkpoint_seq: 0,
-        checkpoint_head: data_start,
-    });
+    let header = match LaneHeader::decode(&bytes) {
+        Ok(header) => header,
+        Err(error) => {
+            if bytes.iter().all(|byte| *byte == 0) {
+                LaneHeader {
+                    lane_id,
+                    capacity: superblock.lane_capacity,
+                    head: data_start,
+                    seq: 1,
+                    checkpoint_seq: 0,
+                    checkpoint_head: data_start,
+                }
+            } else {
+                return Err(StoreError::corrupt(format!(
+                    "lane {lane_id} header is invalid: {error}"
+                )));
+            }
+        }
+    };
     if header.lane_id != lane_id {
         return Err(StoreError::corrupt(format!(
             "lane header id mismatch: {} != {lane_id}",
@@ -2218,6 +2271,25 @@ mod tests {
             futures::executor::block_on(db.get_attachment("blob1", 0)).unwrap(),
             Some(b"hello".to_vec())
         );
+    }
+
+    #[test]
+    fn compaction_aborts_when_blob_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let mut message = message("blob1", "alice", "Attachment", "body");
+        message.attachments.push(tide_core::Attachment {
+            filename: "file.bin".into(),
+            content_type: "application/octet-stream".into(),
+            size: 5,
+            data: b"hello".to_vec(),
+        });
+        futures::executor::block_on(db.append_message_with_blobs(message)).unwrap();
+        let blob_id = db.state().blob_refs.read().get("blob1:0").cloned().unwrap();
+        db.state().blobs.remove(&blob_id).unwrap();
+        assert!(futures::executor::block_on(db.compact()).is_err());
+        assert!(db.get_message("blob1").unwrap().is_some());
     }
 
     #[test]
@@ -2571,12 +2643,35 @@ mod tests {
         let start = second.offset as usize;
         let end = (second.offset + second.total_len) as usize;
         assert!(end <= corrupt.len());
-        corrupt[start + 80..start + 120].fill(0);
+        corrupt[start + 80..end].fill(0);
         std::fs::write(&path, &corrupt).unwrap();
 
         let db = Db::open(&path, options()).unwrap();
         assert!(db.get_message("1").unwrap().is_some());
         assert!(db.get_message("2").unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_mid_lane_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let first = db
+            .append_message_blocking(message("1", "alice", "Hello", "world"))
+            .unwrap();
+        db.append_message_blocking(message("2", "alice", "Second", "body"))
+            .unwrap();
+        db.append_message_blocking(message("3", "alice", "Third", "body"))
+            .unwrap();
+        drop(db);
+
+        let bytes = std::fs::read(&path).unwrap();
+        let mut corrupt = bytes;
+        let start = first.offset as usize;
+        corrupt[start + 80..start + 120].fill(0);
+        std::fs::write(&path, &corrupt).unwrap();
+
+        assert!(Db::open(&path, options()).is_err());
     }
 
     fn bulky_body(len: usize) -> String {

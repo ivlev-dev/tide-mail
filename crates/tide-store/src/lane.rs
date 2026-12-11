@@ -516,27 +516,53 @@ pub(crate) fn replay_lane(
         if header.iter().all(|byte| *byte == 0) {
             break;
         }
+        let remaining = &mmap[offset..end];
         let total_len = match crate::batch::peek_batch_len(header) {
             Ok(value) => value,
-            Err(_) => break,
+            Err(error) => {
+                if zero_suffix_start(&remaining[..64]) < 64 {
+                    break;
+                }
+                return Err(StoreError::corrupt(format!(
+                    "corrupt batch header at {head}: {error}"
+                )));
+            }
         };
         if head + total_len > data_end {
-            break;
+            return Err(StoreError::corrupt(format!(
+                "batch at {head} exceeds lane capacity"
+            )));
         }
         let batch_end = usize::try_from(head + total_len)
             .map_err(|_| StoreError::corrupt("batch end overflow"))?;
         if batch_end > mmap.len() {
-            break;
+            return Err(StoreError::corrupt("batch outside mmap"));
         }
         let decoded = match crate::batch::decode_batch(&mmap[offset..batch_end]) {
             Ok(value) => value,
-            Err(_) => break,
+            Err(error) => {
+                let total_len = usize::try_from(total_len)
+                    .map_err(|_| StoreError::corrupt("batch length overflow"))?;
+                if zero_suffix_start(remaining) < total_len {
+                    break;
+                }
+                return Err(StoreError::corrupt(format!(
+                    "corrupt batch at {head}: {error}"
+                )));
+            }
         };
         head += total_len;
         seq = decoded.seq.saturating_add(1);
         batches.push(decoded);
     }
     Ok((head, seq, batches))
+}
+
+fn zero_suffix_start(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1)
 }
 
 #[cfg(test)]
