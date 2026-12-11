@@ -165,7 +165,7 @@ struct Snapshot {
     lanes: Vec<LanePosition>,
 }
 
-const SNAPSHOT_VERSION: u32 = 10;
+const SNAPSHOT_VERSION: u32 = 11;
 const SNAPSHOT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, SilentProto)]

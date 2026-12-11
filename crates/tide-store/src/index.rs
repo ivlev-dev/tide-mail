@@ -84,6 +84,7 @@ impl SearchQuery {
     }
 
     pub fn similarity(mut self, embedding: &[f32]) -> Self {
+        let embedding = normalize_embedding(embedding);
         let mut bytes = Vec::with_capacity(embedding.len() * 4);
         for value in embedding {
             bytes.extend_from_slice(&value.to_le_bytes());
@@ -538,7 +539,8 @@ impl SearchIndex {
 
     pub fn set_embedding(&mut self, id: &str, embedding: Vec<f32>) {
         if self.by_id.contains_key(id) {
-            self.embeddings.insert(id.to_string(), embedding);
+            self.embeddings
+                .insert(id.to_string(), normalize_embedding(&embedding));
         }
     }
 
@@ -981,19 +983,26 @@ fn decode_embedding(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+fn normalize_embedding(values: &[f32]) -> Vec<f32> {
+    let norm = values
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>()
+        .sqrt();
+    if norm == 0.0 {
+        return values.to_vec();
+    }
+    values
+        .iter()
+        .map(|value| (f64::from(*value) / norm) as f32)
+        .collect()
+}
+
 fn cosine_similarity(left: &[f32], right: &[f32]) -> f64 {
-    let mut dot = 0.0;
-    let mut left_norm = 0.0;
-    let mut right_norm = 0.0;
-    for (left, right) in left.iter().zip(right) {
-        dot += f64::from(*left) * f64::from(*right);
-        left_norm += f64::from(*left) * f64::from(*left);
-        right_norm += f64::from(*right) * f64::from(*right);
-    }
-    if left_norm == 0.0 || right_norm == 0.0 {
-        return 0.0;
-    }
-    dot / (left_norm.sqrt() * right_norm.sqrt())
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| f64::from(*left) * f64::from(*right))
+        .sum()
 }
 
 fn tokenize(value: &str) -> Vec<Arc<str>> {

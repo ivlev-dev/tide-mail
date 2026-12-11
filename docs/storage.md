@@ -71,7 +71,7 @@ BatchFooter (64 B)
 
 ## Снапшоты индекса
 
-`Db::snapshot()` (и `flush()`) сериализует `SearchIndex` (включая эмбеддинги), каталог сообщений, change log, папки, ACL, blob-refs и позиции lane в bincode + zstd. Формат снапшота версионирован (`SNAPSHOT_VERSION = 10`). Снапшот режется на чанки по 8 МиБ и пишется в index lane (lane 1) как `META`-записи `snap:<id>:<chunk>`, затем манифест `snap:<id>`.
+`Db::snapshot()` (и `flush()`) сериализует `SearchIndex` (включая эмбеддинги), каталог сообщений, change log, папки, ACL, blob-refs и позиции lane в bincode + zstd. Формат снапшота версионирован (`SNAPSHOT_VERSION = 11`). Снапшот режется на чанки по 8 МиБ и пишется в index lane (lane 1) как `META`-записи `snap:<id>:<chunk>`, затем манифест `snap:<id>`.
 
 При старте:
 
