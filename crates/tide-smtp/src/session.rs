@@ -3,8 +3,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
+use std::net::Ipv6Addr;
+
 use crate::address::validate_address;
-use crate::command::{Command, parse_command};
+use crate::command::{Command, MailCommand, RcptCommand, parse_command};
 use crate::config::{AuthMechanism, SmtpConfig};
 use crate::reply::Reply;
 
@@ -161,6 +163,13 @@ impl SmtpSession {
             ))];
         }
         if line.len() > self.config.max_line_size && self.state != State::Data {
+            if matches!(
+                self.state,
+                State::AuthPlain | State::AuthLoginUser | State::AuthLoginPass
+            ) {
+                self.state = State::Command;
+                self.auth_username = None;
+            }
             return vec![Action::Reply(Reply::new(500, "Line too long"))];
         }
         match self.state {
@@ -174,8 +183,7 @@ impl SmtpSession {
 
     pub fn feed_bdat_chunk(&mut self, chunk: &[u8], last: bool) -> Vec<Action> {
         if self.data.len() + chunk.len() > self.config.max_message_size {
-            self.data.clear();
-            self.bdat_active = false;
+            self.abort_transaction();
             return vec![Action::Reply(Reply::new(
                 552,
                 "5.3.4 Message size exceeds fixed maximum",
@@ -192,8 +200,7 @@ impl SmtpSession {
 
     pub fn feed_burl_chunk(&mut self, chunk: &[u8], last: bool) -> Vec<Action> {
         if self.data.len() + chunk.len() > self.config.max_message_size {
-            self.data.clear();
-            self.bdat_active = false;
+            self.abort_transaction();
             return vec![Action::Reply(Reply::new(
                 552,
                 "5.3.4 Message size exceeds fixed maximum",
@@ -216,20 +223,32 @@ impl SmtpSession {
         self.helo = None;
         self.authenticated = None;
         self.envelope = None;
+        self.data.clear();
+        self.data_too_large = false;
+        self.bdat_active = false;
         self.state = State::Command;
         self.auth_username = None;
     }
 
     pub fn auth_success(&mut self, username: impl Into<String>) -> Reply {
         self.authenticated = Some(username.into());
-        self.envelope = None;
         self.state = State::Command;
+        self.auth_username = None;
         Reply::new(235, "2.7.0 Authentication successful")
     }
 
     pub fn auth_failure(&mut self) -> Reply {
         self.state = State::Command;
+        self.auth_username = None;
         Reply::new(535, "5.7.8 Authentication credentials invalid")
+    }
+
+    fn abort_transaction(&mut self) {
+        self.envelope = None;
+        self.data.clear();
+        self.data_too_large = false;
+        self.bdat_active = false;
+        self.state = State::Command;
     }
 
     pub fn message_accepted() -> Reply {
@@ -245,6 +264,9 @@ impl SmtpSession {
             Command::Ehlo(name) => self.hello(name, false),
             Command::Lhlo(name) => self.hello(name, true),
             Command::Helo(name) => {
+                if self.config.lmtp {
+                    return vec![Action::Reply(Reply::new(500, "5.5.2 Use LHLO with LMTP"))];
+                }
                 self.helo = Some(name);
                 self.envelope = None;
                 vec![Action::Reply(Reply::new(
@@ -253,6 +275,9 @@ impl SmtpSession {
                 ))]
             }
             Command::Mail(mail) => {
+                if let Err(reply) = validate_mail_params(&mail) {
+                    return vec![Action::Reply(reply)];
+                }
                 if !self.require_helo() {
                     return vec![Action::Reply(Reply::new(503, "5.5.1 Send EHLO first"))];
                 }
@@ -308,7 +333,18 @@ impl SmtpSession {
                         ))];
                     }
                 }
-                let envid = mail.param("ENVID").map(str::to_string);
+                let envid = match mail.param("ENVID") {
+                    Some(value) => {
+                        if !self.config.enable_dsn || !is_xtext(value) {
+                            return vec![Action::Reply(Reply::new(
+                                501,
+                                "5.5.4 Invalid ENVID parameter",
+                            ))];
+                        }
+                        Some(value.to_string())
+                    }
+                    None => None,
+                };
                 let require_tls = mail.has_param("REQUIRETLS");
                 let now = now_secs();
                 let hold_for = mail.param("HOLDFOR");
@@ -358,22 +394,33 @@ impl SmtpSession {
                     ))];
                 }
                 let body = mail.param("BODY").map(str::to_ascii_uppercase);
-                let body_8bitmime = body.as_deref() == Some("8BITMIME");
-                let body_binarymime = body.as_deref() == Some("BINARYMIME");
-                if body_8bitmime && !self.config.enable_8bitmime {
-                    return vec![Action::Reply(Reply::new(
-                        504,
-                        "5.5.4 8BITMIME is not supported",
-                    ))];
-                }
-                if body_binarymime
-                    && (!self.config.enable_binarymime || !self.config.enable_chunking)
-                {
-                    return vec![Action::Reply(Reply::new(
-                        504,
-                        "5.5.4 BINARYMIME is not supported",
-                    ))];
-                }
+                let (body_8bitmime, body_binarymime) = match body.as_deref() {
+                    None | Some("7BIT") => (false, false),
+                    Some("8BITMIME") => {
+                        if !self.config.enable_8bitmime {
+                            return vec![Action::Reply(Reply::new(
+                                504,
+                                "5.5.4 8BITMIME is not supported",
+                            ))];
+                        }
+                        (true, false)
+                    }
+                    Some("BINARYMIME") => {
+                        if !self.config.enable_binarymime || !self.config.enable_chunking {
+                            return vec![Action::Reply(Reply::new(
+                                504,
+                                "5.5.4 BINARYMIME is not supported",
+                            ))];
+                        }
+                        (false, true)
+                    }
+                    Some(_) => {
+                        return vec![Action::Reply(Reply::new(
+                            501,
+                            "5.5.4 Invalid BODY parameter",
+                        ))];
+                    }
+                };
                 let mut envelope = Envelope::new(from);
                 envelope.size = size;
                 envelope.smtputf8 = smtputf8;
@@ -391,6 +438,9 @@ impl SmtpSession {
                 vec![Action::Reply(Reply::new(250, "2.1.0 Sender accepted"))]
             }
             Command::Rcpt(rcpt) => {
+                if let Err(reply) = validate_rcpt_params(&rcpt) {
+                    return vec![Action::Reply(reply)];
+                }
                 if self.envelope.is_none() {
                     return vec![Action::Reply(Reply::new(503, "5.5.1 Send MAIL first"))];
                 }
@@ -415,18 +465,32 @@ impl SmtpSession {
                 }
                 let notify = rcpt.param("NOTIFY").map(str::to_ascii_uppercase);
                 if let Some(notify) = &notify {
-                    if !self.config.enable_dsn
-                        || !notify
-                            .split(',')
-                            .all(|value| matches!(value, "SUCCESS" | "FAILURE" | "DELAY" | "NEVER"))
-                    {
+                    let values = notify.split(',').collect::<Vec<_>>();
+                    let invalid = !self.config.enable_dsn
+                        || values.is_empty()
+                        || values.iter().any(|value| {
+                            !matches!(*value, "SUCCESS" | "FAILURE" | "DELAY" | "NEVER")
+                        })
+                        || (values.contains(&"NEVER") && values.len() > 1);
+                    if invalid {
                         return vec![Action::Reply(Reply::new(
                             501,
                             "5.5.4 Invalid NOTIFY parameter",
                         ))];
                     }
                 }
-                let orcpt = rcpt.param("ORCPT").map(str::to_string);
+                let orcpt = match rcpt.param("ORCPT") {
+                    Some(value) => {
+                        if !self.config.enable_dsn || !is_orcpt(value) {
+                            return vec![Action::Reply(Reply::new(
+                                501,
+                                "5.5.4 Invalid ORCPT parameter",
+                            ))];
+                        }
+                        Some(value.to_string())
+                    }
+                    None => None,
+                };
                 envelope.to.push(recipient.clone());
                 envelope.recipients.push(Recipient {
                     address: recipient,
@@ -440,6 +504,16 @@ impl SmtpSession {
                     return vec![Action::Reply(Reply::new(
                         504,
                         "5.5.4 BURL is not supported",
+                    ))];
+                }
+                let scheme = match validate_burl_url(&url) {
+                    Ok(scheme) => scheme,
+                    Err(reply) => return vec![Action::Reply(reply)],
+                };
+                if scheme == "imap" && !self.config.enable_burl_imap {
+                    return vec![Action::Reply(Reply::new(
+                        504,
+                        "5.5.4 BURL imap is not supported",
                     ))];
                 }
                 let Some(envelope) = &self.envelope else {
@@ -468,6 +542,7 @@ impl SmtpSession {
                     return vec![Action::Reply(Reply::new(503, "5.5.1 Send RCPT first"))];
                 }
                 if size > self.config.max_message_size as u64 {
+                    self.abort_transaction();
                     return vec![Action::Reply(Reply::new(
                         552,
                         "5.3.4 Message size exceeds fixed maximum",
@@ -542,8 +617,8 @@ impl SmtpSession {
             }
             Command::Auth { mechanism, initial } => self.start_auth(&mechanism, initial),
             Command::Vrfy(_) => vec![Action::Reply(Reply::new(
-                252,
-                "2.5.2 Cannot verify user, but will accept message",
+                502,
+                "5.5.1 VRFY is not supported",
             ))],
             Command::Expn(_) => vec![Action::Reply(Reply::new(
                 502,
@@ -559,7 +634,7 @@ impl SmtpSession {
             ))],
             Command::Help(_) => vec![Action::Reply(Reply::new(
                 214,
-                "2.0.0 EHLO HELO MAIL RCPT DATA RSET NOOP QUIT STARTTLS AUTH VRFY EXPN ETRN TURN HELP",
+                "2.0.0 EHLO HELO LHLO MAIL RCPT DATA BDAT RSET NOOP QUIT STARTTLS AUTH HELP",
             ))],
             Command::Unknown(verb) => vec![Action::Reply(Reply::new(
                 500,
@@ -655,6 +730,12 @@ impl SmtpSession {
         if self.helo.is_none() {
             return vec![Action::Reply(Reply::new(503, "5.5.1 Send EHLO first"))];
         }
+        if self.envelope.is_some() {
+            return vec![Action::Reply(Reply::new(
+                503,
+                "5.5.1 AUTH is not allowed during a mail transaction",
+            ))];
+        }
         if self.authenticated.is_some() {
             return vec![Action::Reply(Reply::new(
                 503,
@@ -708,6 +789,25 @@ impl SmtpSession {
                 }
             }
             AuthMechanism::Login => {
+                if let Some(initial) = initial {
+                    let username = match decode_login_response(&initial) {
+                        Some(username) if !username.is_empty() => username,
+                        _ => {
+                            self.state = State::Command;
+                            self.auth_username = None;
+                            return vec![Action::Reply(Reply::new(
+                                501,
+                                "5.5.2 Invalid AUTH LOGIN response",
+                            ))];
+                        }
+                    };
+                    self.auth_username = Some(username);
+                    self.state = State::AuthLoginPass;
+                    return vec![Action::AuthChallenge {
+                        mechanism: "LOGIN".into(),
+                        challenge: BASE64.encode("Password:"),
+                    }];
+                }
                 self.state = State::AuthLoginUser;
                 self.auth_username = None;
                 vec![Action::AuthChallenge {
@@ -783,8 +883,7 @@ impl SmtpSession {
             ))];
         };
         if self.data_too_large || self.data.len() > self.config.max_message_size {
-            self.data.clear();
-            self.data_too_large = false;
+            self.abort_transaction();
             return vec![Action::Reply(Reply::new(
                 552,
                 "5.3.4 Message size exceeds fixed maximum",
@@ -830,6 +929,11 @@ fn trim_crlf(line: &[u8]) -> &[u8] {
         .unwrap_or(line)
 }
 
+fn decode_login_response(value: &str) -> Option<String> {
+    let decoded = BASE64.decode(value.trim()).ok()?;
+    Some(String::from_utf8_lossy(&decoded).to_string())
+}
+
 fn decode_plain(value: &str) -> Option<(String, String)> {
     let decoded = BASE64.decode(value.trim()).ok()?;
     let parts: Vec<&[u8]> = decoded.split(|byte| *byte == 0).collect();
@@ -845,6 +949,172 @@ fn decode_plain(value: &str) -> Option<(String, String)> {
         String::from_utf8_lossy(username).to_string(),
         String::from_utf8_lossy(secret).to_string(),
     ))
+}
+
+const MAIL_PARAMS: &[&str] = &[
+    "SIZE",
+    "BODY",
+    "SMTPUTF8",
+    "RET",
+    "ENVID",
+    "REQUIRETLS",
+    "HOLDFOR",
+    "HOLDUNTIL",
+    "FUTURERELEASE",
+    "BY",
+];
+
+const RCPT_PARAMS: &[&str] = &["NOTIFY", "ORCPT"];
+
+fn validate_mail_params(mail: &MailCommand) -> Result<(), Reply> {
+    validate_params(
+        &mail.params,
+        MAIL_PARAMS,
+        &["SIZE", "BODY", "RET", "ENVID", "HOLDFOR", "HOLDUNTIL", "BY"],
+        &["SMTPUTF8", "REQUIRETLS", "FUTURERELEASE"],
+    )
+}
+
+fn validate_rcpt_params(rcpt: &RcptCommand) -> Result<(), Reply> {
+    validate_params(&rcpt.params, RCPT_PARAMS, RCPT_PARAMS, &[])
+}
+
+fn validate_params(
+    params: &[(String, Option<String>)],
+    allowed: &[&str],
+    valued: &[&str],
+    flags: &[&str],
+) -> Result<(), Reply> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (name, value) in params {
+        if !allowed
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+        {
+            return Err(Reply::new(
+                555,
+                format!("5.5.4 Unsupported parameter: {name}"),
+            ));
+        }
+        if seen.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+            return Err(Reply::new(
+                501,
+                format!("5.5.4 Duplicate parameter: {name}"),
+            ));
+        }
+        seen.push(name.as_str());
+        if valued.iter().any(|key| key.eq_ignore_ascii_case(name)) && value.is_none() {
+            return Err(Reply::new(501, format!("5.5.4 {name} requires a value")));
+        }
+        if flags.iter().any(|key| key.eq_ignore_ascii_case(name)) && value.is_some() {
+            return Err(Reply::new(
+                501,
+                format!("5.5.4 {name} does not take a value"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_hex_digit(byte: u8) -> bool {
+    byte.is_ascii_hexdigit()
+}
+
+fn is_xtext(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'=' {
+            if index + 2 >= bytes.len()
+                || !is_hex_digit(bytes[index + 1])
+                || !is_hex_digit(bytes[index + 2])
+            {
+                return false;
+            }
+            index += 3;
+        } else if (0x21..=0x7e).contains(&byte) && byte != b'+' {
+            index += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_orcpt(value: &str) -> bool {
+    let Some((address_type, xtext)) = value.split_once(';') else {
+        return false;
+    };
+    if address_type.is_empty()
+        || !address_type
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b';' | b'=' | b'+'))
+    {
+        return false;
+    }
+    is_xtext(xtext)
+}
+
+fn validate_burl_url(url: &str) -> Result<&'static str, Reply> {
+    if url.is_empty() || url.chars().any(|character| character.is_control()) {
+        return Err(Reply::new(501, "5.5.4 Invalid BURL URL"));
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(Reply::new(501, "5.5.4 Invalid BURL URL"));
+    };
+    let scheme = match scheme.to_ascii_lowercase().as_str() {
+        "https" => "https",
+        "imap" => "imap",
+        _ => return Err(Reply::new(501, "5.5.4 Invalid BURL scheme")),
+    };
+    if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+        return Err(Reply::new(501, "5.5.4 Invalid BURL URL"));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(Reply::new(501, "5.5.4 BURL URL requires a host"));
+    }
+    if let Some(literal) = authority.strip_prefix('[') {
+        let Some(end) = literal.find(']') else {
+            return Err(Reply::new(501, "5.5.4 Invalid BURL host"));
+        };
+        let address = &literal[..end];
+        if address.is_empty() || address.parse::<Ipv6Addr>().is_err() {
+            return Err(Reply::new(501, "5.5.4 Invalid BURL host"));
+        }
+        let remainder = &literal[end + 1..];
+        if !remainder.is_empty() {
+            let Some(port) = remainder.strip_prefix(':') else {
+                return Err(Reply::new(501, "5.5.4 Invalid BURL port"));
+            };
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(Reply::new(501, "5.5.4 Invalid BURL port"));
+            }
+        }
+        return Ok(scheme);
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err(Reply::new(501, "5.5.4 Invalid BURL host"));
+    }
+    if let Some(port) = port {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Reply::new(501, "5.5.4 Invalid BURL port"));
+        }
+    }
+    Ok(scheme)
 }
 
 fn now_secs() -> i64 {
@@ -892,6 +1162,9 @@ fn parse_deliver_by(value: Option<&str>, config: &SmtpConfig) -> Result<Option<S
         .next()
         .and_then(|token| token.parse::<i64>().ok())
         .ok_or_else(|| Reply::new(501, "5.5.4 Invalid BY value"))?;
+    if time < 0 {
+        return Err(Reply::new(501, "5.5.4 BY value must not be negative"));
+    }
     let mode = parts
         .next()
         .map(str::to_ascii_uppercase)
@@ -899,13 +1172,14 @@ fn parse_deliver_by(value: Option<&str>, config: &SmtpConfig) -> Result<Option<S
     if !matches!(mode.as_str(), "R" | "N") {
         return Err(Reply::new(501, "5.5.4 Invalid BY mode"));
     }
-    if mode == "R" && time <= 0 {
+    if mode == "R" && time == 0 {
         return Err(Reply::new(501, "5.5.4 BY mode R requires positive time"));
     }
     if let Some(trace) = parts.next() {
-        if !trace.eq_ignore_ascii_case("T") {
-            return Err(Reply::new(501, "5.5.4 Invalid BY trace option"));
+        if trace.eq_ignore_ascii_case("T") {
+            return Err(Reply::new(501, "5.5.4 BY trace option is not supported"));
         }
+        return Err(Reply::new(501, "5.5.4 Invalid BY trace option"));
     }
     Ok(Some(format!("{time};{mode}")))
 }
@@ -1296,5 +1570,274 @@ mod tests {
         );
         session.feed_line(b"MAIL FROM:<a@example.com>");
         assert_eq!(replies(&session.feed_line(b"DATA"))[0].code, 503);
+    }
+
+    #[test]
+    fn auth_login_with_initial_response() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        let encoded = BASE64.encode("alice");
+        let actions = session.feed_line(format!("AUTH LOGIN {encoded}").as_bytes());
+        match &actions[0] {
+            Action::AuthChallenge { challenge, .. } => {
+                assert_eq!(challenge, &BASE64.encode("Password:"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let actions = session.feed_line(&BASE64.encode("secret").into_bytes());
+        assert_eq!(
+            actions[0],
+            Action::AuthComplete {
+                mechanism: "LOGIN".into(),
+                username: "alice".into(),
+                secret: "secret".into()
+            }
+        );
+    }
+
+    #[test]
+    fn auth_login_rejects_invalid_initial_response() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        let actions = session.feed_line(b"AUTH LOGIN !!!");
+        assert_eq!(replies(&actions)[0].code, 501);
+        assert_eq!(session.state, State::Command);
+    }
+
+    #[test]
+    fn auth_is_rejected_during_transaction() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        session.feed_line(b"RCPT TO:<b@example.com>");
+        let encoded = BASE64.encode("\0alice\0secret");
+        let actions = session.feed_line(format!("AUTH PLAIN {encoded}").as_bytes());
+        assert_eq!(replies(&actions)[0].code, 503);
+        assert!(session.envelope.is_some());
+        assert_eq!(session.auth_success("alice").code, 235);
+        assert!(session.envelope.is_some());
+    }
+
+    #[test]
+    fn lmtp_rejects_helo() {
+        let (mut session, _) = SmtpSession::new(SmtpConfig {
+            lmtp: true,
+            ..SmtpConfig::default()
+        });
+        assert_eq!(replies(&session.feed_line(b"HELO client"))[0].code, 500);
+        assert_eq!(session.helo(), None);
+        assert_eq!(replies(&session.feed_line(b"LHLO client"))[0].code, 250);
+    }
+
+    #[test]
+    fn rejects_unknown_and_invalid_mail_params() {
+        for (line, expected) in [
+            (&b"MAIL FROM:<a@example.com> FOO=bar"[..], 555),
+            (&b"MAIL FROM:<a@example.com> BODY=FOO"[..], 501),
+            (&b"MAIL FROM:<a@example.com> SIZE"[..], 501),
+            (&b"MAIL FROM:<a@example.com> SIZE=10 SIZE=20"[..], 501),
+            (&b"MAIL FROM:<a@example.com> ENVID=bad+value"[..], 501),
+            (&b"MAIL FROM:<a@example.com> SMTPUTF8=1"[..], 501),
+            (&b"MAIL FROM:<a@example.com> BY=-5;R"[..], 501),
+            (&b"MAIL FROM:<a@example.com> BY=10;R;T"[..], 501),
+            (&b"MAIL FROM:<a@example.com> BODY=7BIT"[..], 250),
+        ] {
+            let mut session = session();
+            session.feed_line(b"EHLO client");
+            assert_eq!(
+                replies(&session.feed_line(line))[0].code,
+                expected,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_and_invalid_rcpt_params() {
+        for (line, expected) in [
+            (&b"RCPT TO:<b@example.com> FOO=bar"[..], 555),
+            (&b"RCPT TO:<b@example.com> NOTIFY=NEVER,SUCCESS"[..], 501),
+            (&b"RCPT TO:<b@example.com> NOTIFY=NEVER,FAILURE"[..], 501),
+            (&b"RCPT TO:<b@example.com> NOTIFY=BOGUS"[..], 501),
+            (&b"RCPT TO:<b@example.com> ORCPT=rfc822"[..], 501),
+            (&b"RCPT TO:<b@example.com> ORCPT=rfc822;bad+value"[..], 501),
+            (
+                &b"RCPT TO:<b@example.com> ORCPT=rfc822;b@example.com"[..],
+                250,
+            ),
+            (&b"RCPT TO:<b@example.com> NOTIFY=SUCCESS"[..], 250),
+        ] {
+            let mut session = session();
+            session.feed_line(b"EHLO client");
+            session.feed_line(b"MAIL FROM:<a@example.com>");
+            assert_eq!(
+                replies(&session.feed_line(line))[0].code,
+                expected,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn validates_burl_syntax() {
+        let mut session = submission_session();
+        session.feed_line(b"EHLO client");
+        for line in [
+            &b"BURL ftp://example.com/message LAST"[..],
+            &b"BURL https:///message LAST"[..],
+            &b"BURL https://example.com:abc/message LAST"[..],
+        ] {
+            assert_eq!(
+                replies(&session.feed_line(line))[0].code,
+                501,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+        assert_eq!(
+            replies(&session.feed_line(b"BURL imap://imap.example.com/message LAST"))[0].code,
+            504
+        );
+
+        let mut session = SmtpSession::new(SmtpConfig {
+            enable_burl: true,
+            enable_burl_imap: true,
+            allow_insecure_auth: true,
+            ..SmtpConfig::default()
+        })
+        .0;
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        session.feed_line(b"RCPT TO:<b@example.com>");
+        let actions = session.feed_line(b"BURL imap://imap.example.com/mailbox/;UID=1 LAST");
+        assert_eq!(
+            actions[0],
+            Action::FetchBurl {
+                url: "imap://imap.example.com/mailbox/;UID=1".into(),
+                last: true
+            }
+        );
+    }
+
+    #[test]
+    fn bdat_overflow_resets_transaction() {
+        let mut session = SmtpSession::new(SmtpConfig {
+            max_message_size: 8,
+            ..SmtpConfig::default()
+        })
+        .0;
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        session.feed_line(b"RCPT TO:<b@example.com>");
+        assert!(matches!(
+            session.feed_line(b"BDAT 8 LAST")[0],
+            Action::ReadBdat { .. }
+        ));
+        let actions = session.feed_bdat_chunk(b"123456789", true);
+        assert_eq!(replies(&actions)[0].code, 552);
+        assert!(session.envelope.is_none());
+        assert!(session.data.is_empty());
+        assert!(!session.bdat_active);
+        assert_eq!(replies(&session.feed_line(b"DATA"))[0].code, 503);
+    }
+
+    #[test]
+    fn declared_bdat_overflow_resets_transaction() {
+        let mut session = SmtpSession::new(SmtpConfig {
+            max_message_size: 8,
+            ..SmtpConfig::default()
+        })
+        .0;
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        session.feed_line(b"RCPT TO:<b@example.com>");
+        let actions = session.feed_line(b"BDAT 9 LAST");
+        assert_eq!(replies(&actions)[0].code, 552);
+        assert!(session.envelope.is_none());
+    }
+
+    #[test]
+    fn burl_overflow_resets_transaction() {
+        let mut session = SmtpSession::new(SmtpConfig {
+            max_message_size: 8,
+            enable_burl: true,
+            allow_insecure_auth: true,
+            ..SmtpConfig::default()
+        })
+        .0;
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        session.feed_line(b"RCPT TO:<b@example.com>");
+        assert!(matches!(
+            session.feed_line(b"BURL https://example.com/message LAST")[0],
+            Action::FetchBurl { .. }
+        ));
+        let actions = session.feed_burl_chunk(b"123456789", true);
+        assert_eq!(replies(&actions)[0].code, 552);
+        assert!(session.envelope.is_none());
+        assert!(session.data.is_empty());
+        assert!(!session.bdat_active);
+    }
+
+    #[test]
+    fn tls_established_clears_bdat_state() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        session.feed_line(b"RCPT TO:<b@example.com>");
+        assert!(matches!(
+            session.feed_line(b"BDAT 4")[0],
+            Action::ReadBdat { .. }
+        ));
+        let actions = session.feed_bdat_chunk(b"abcd", false);
+        assert_eq!(replies(&actions)[0].code, 250);
+        assert!(!session.data.is_empty());
+        assert!(session.bdat_active);
+        session.tls_established();
+        assert!(session.data.is_empty());
+        assert!(!session.bdat_active);
+        assert!(session.envelope.is_none());
+        assert_eq!(session.state, State::Command);
+    }
+
+    #[test]
+    fn oversized_auth_line_resets_auth_state() {
+        let mut session = SmtpSession::new(SmtpConfig {
+            max_line_size: 16,
+            allow_insecure_auth: true,
+            ..SmtpConfig::default()
+        })
+        .0;
+        session.feed_line(b"EHLO c");
+        assert!(matches!(
+            session.feed_line(b"AUTH LOGIN")[0],
+            Action::AuthChallenge { .. }
+        ));
+        let long = format!("AUTH PLAIN {}", "A".repeat(64));
+        let actions = session.feed_line(long.as_bytes());
+        assert_eq!(replies(&actions)[0].code, 500);
+        assert_eq!(session.state, State::Command);
+        assert!(session.auth_username.is_none());
+        assert_eq!(replies(&session.feed_line(b"NOOP"))[0].code, 250);
+    }
+
+    #[test]
+    fn vrfy_and_help_only_advertise_supported_commands() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        assert_eq!(
+            replies(&session.feed_line(b"VRFY alice@example.com"))[0].code,
+            502
+        );
+        let reply = replies(&session.feed_line(b"HELP")).remove(0);
+        let text = reply.lines.join(" ");
+        for command in ["EXPN", "ETRN", "TURN", "VRFY"] {
+            assert!(
+                !text.split_whitespace().any(|word| word == command),
+                "{command} should not be advertised: {text}"
+            );
+        }
     }
 }

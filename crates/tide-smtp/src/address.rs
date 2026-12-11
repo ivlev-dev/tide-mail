@@ -20,21 +20,10 @@ pub fn validate_address(address: &str, smtputf8: bool) -> Result<String, String>
         return Err("SMTPUTF8 is required for the local part".into());
     }
     let quoted = local.starts_with('"') && local.ends_with('"') && local.len() >= 2;
-    if !quoted
-        && local
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err("invalid character in local part".into());
-    }
     if quoted {
-        let inner = &local[1..local.len() - 1];
-        if inner
-            .chars()
-            .any(|ch| ch.is_control() || ch == '\n' || ch == '\r')
-        {
-            return Err("invalid character in quoted local part".into());
-        }
+        validate_quoted_local(&local[1..local.len() - 1])?;
+    } else {
+        validate_dot_atom(local, smtputf8)?;
     }
     let local = if quoted {
         local.to_string()
@@ -47,12 +36,105 @@ pub fn validate_address(address: &str, smtputf8: bool) -> Result<String, String>
 
 fn strip_source_route(address: &str) -> String {
     let address = address.trim();
-    if address.starts_with('@') {
-        if let Some((_, rest)) = address.rsplit_once(':') {
-            return rest.to_string();
+    if !address.starts_with('@') {
+        return address.to_string();
+    }
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut bracket_depth = 0usize;
+    for (index, character) in address.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quote {
+            match character {
+                '\\' => escaped = true,
+                '"' => in_quote = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => in_quote = true,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ':' if bracket_depth == 0 => return address[index + 1..].to_string(),
+            _ => {}
         }
     }
     address.to_string()
+}
+
+fn validate_dot_atom(local: &str, smtputf8: bool) -> Result<(), String> {
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return Err("invalid dot placement in local part".into());
+    }
+    if !local
+        .chars()
+        .all(|character| character == '.' || is_atext(character, smtputf8))
+    {
+        return Err("invalid character in local part".into());
+    }
+    Ok(())
+}
+
+fn is_atext(character: char, smtputf8: bool) -> bool {
+    if character.is_ascii_alphanumeric() {
+        return true;
+    }
+    if character.is_ascii() {
+        return matches!(
+            character,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '/'
+                | '='
+                | '?'
+                | '^'
+                | '_'
+                | '`'
+                | '{'
+                | '|'
+                | '}'
+                | '~'
+        );
+    }
+    smtputf8 && !character.is_control() && !character.is_whitespace()
+}
+
+fn validate_quoted_local(inner: &str) -> Result<(), String> {
+    let mut escaped = false;
+    for character in inner.chars() {
+        if escaped {
+            if character == '\r' || character == '\n' || character.is_control() {
+                return Err("invalid character in quoted local part".into());
+            }
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '"' => return Err("invalid quote in quoted local part".into()),
+            character if character == '\r' || character == '\n' => {
+                return Err("invalid character in quoted local part".into());
+            }
+            character if character.is_control() => {
+                return Err("invalid character in quoted local part".into());
+            }
+            _ => {}
+        }
+    }
+    if escaped {
+        return Err("trailing escape in quoted local part".into());
+    }
+    Ok(())
 }
 
 fn normalize_domain(domain: &str, smtputf8: bool) -> Result<String, String> {
@@ -61,15 +143,7 @@ fn normalize_domain(domain: &str, smtputf8: bool) -> Result<String, String> {
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
     {
-        if let Some(ipv6) = literal.strip_prefix("IPv6:") {
-            ipv6.parse::<Ipv6Addr>()
-                .map_err(|_| "invalid IPv6 address literal")?;
-            return Ok(format!("[IPv6:{ipv6}]"));
-        }
-        literal
-            .parse::<Ipv4Addr>()
-            .map_err(|_| "invalid IPv4 address literal")?;
-        return Ok(format!("[{literal}]"));
+        return normalize_literal(literal);
     }
     if !smtputf8 && !domain.is_ascii() {
         return Err("SMTPUTF8 is required for the domain".into());
@@ -85,6 +159,40 @@ fn normalize_domain(domain: &str, smtputf8: bool) -> Result<String, String> {
         return Err("invalid domain label".into());
     }
     Ok(ascii)
+}
+
+fn normalize_literal(literal: &str) -> Result<String, String> {
+    if let Some((tag, content)) = literal.split_once(':') {
+        if tag.eq_ignore_ascii_case("IPv6") {
+            content
+                .parse::<Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 address literal")?;
+            return Ok(format!("[IPv6:{content}]"));
+        }
+        if is_standardized_tag(tag) && is_general_literal_content(content) {
+            return Ok(format!("[{tag}:{content}]"));
+        }
+        return Err("invalid general address literal".into());
+    }
+    literal
+        .parse::<Ipv4Addr>()
+        .map_err(|_| "invalid IPv4 address literal")?;
+    Ok(format!("[{literal}]"))
+}
+
+fn is_standardized_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 63
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn is_general_literal_content(content: &str) -> bool {
+    !content.is_empty()
+        && content
+            .chars()
+            .all(|character| character.is_ascii_graphic() && !matches!(character, '[' | '\\' | ']'))
 }
 
 #[cfg(test)]
@@ -115,6 +223,10 @@ mod tests {
             validate_address("\"a b\"@example.com.", false).unwrap(),
             "\"a b\"@example.com"
         );
+        assert_eq!(
+            validate_address("\"a\\\"b\"@example.com", false).unwrap(),
+            "\"a\\\"b\"@example.com"
+        );
         assert_eq!(validate_address("<>", false).unwrap(), "");
     }
 
@@ -131,5 +243,49 @@ mod tests {
         assert!(validate_address("user", false).is_err());
         assert!(validate_address("@example.com", false).is_err());
         assert!(validate_address("user@", false).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_dot_atom_local_part() {
+        for address in [
+            "a..b@example.com",
+            ".a@example.com",
+            "a.@example.com",
+            "a .b@example.com",
+            "a(b)@example.com",
+            "a<b@example.com",
+        ] {
+            assert!(
+                validate_address(address, false).is_err(),
+                "expected rejection for {address}"
+            );
+        }
+        assert!(validate_address("a.b+c@example.com", false).is_ok());
+    }
+
+    #[test]
+    fn strips_source_route_without_breaking_ipv6_literal() {
+        assert_eq!(
+            validate_address("@a,@b:user@[IPv6:2001:db8::1]", false).unwrap(),
+            "user@[IPv6:2001:db8::1]"
+        );
+    }
+
+    #[test]
+    fn handles_general_address_literals() {
+        assert_eq!(
+            validate_address("user@[IPv6:2001:db8::1]", false).unwrap(),
+            "user@[IPv6:2001:db8::1]"
+        );
+        assert_eq!(
+            validate_address("user@[ipv6:2001:db8::1]", false).unwrap(),
+            "user@[IPv6:2001:db8::1]"
+        );
+        assert_eq!(
+            validate_address("user@[X-FOO:bar]", false).unwrap(),
+            "user@[X-FOO:bar]"
+        );
+        assert!(validate_address("user@[IPv6:not-an-address]", false).is_err());
+        assert!(validate_address("user@[X-FOO:bad\\content]", false).is_err());
     }
 }

@@ -213,11 +213,35 @@ fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 
 type Params = Vec<(String, Option<String>)>;
 
+fn find_angle_end(value: &str) -> Option<usize> {
+    let mut in_quote = false;
+    let mut escaped = false;
+    for (index, character) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quote {
+            match character {
+                '\\' => escaped = true,
+                '"' => in_quote = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => in_quote = true,
+            '>' => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_path_and_params(value: &str) -> Result<(String, Params), String> {
     let value = value.trim_start();
     let (path, rest) = if let Some(stripped) = value.strip_prefix('<') {
-        let end = stripped
-            .find('>')
+        let end = find_angle_end(stripped)
             .ok_or_else(|| "незакрытый адрес в угловых скобках".to_string())?;
         (stripped[..end].to_string(), &stripped[end + 1..])
     } else {
@@ -317,5 +341,26 @@ mod tests {
     #[test]
     fn rejects_broken_mail() {
         assert!(parse_command(b"MAIL alice@example.com").is_err());
+    }
+
+    #[test]
+    fn parses_quoted_local_part_with_angle_bracket() {
+        let command = parse_command(b"MAIL FROM:<\"a>b\"@example.com> SIZE=10").unwrap();
+        match command {
+            Command::Mail(mail) => {
+                assert_eq!(mail.from, "\"a>b\"@example.com");
+                assert_eq!(mail.param("SIZE"), Some("10"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_quoted_local_part_with_escaped_quote() {
+        let command = parse_command(b"RCPT TO:<\"a\\\">b\"@example.com>").unwrap();
+        match command {
+            Command::Rcpt(rcpt) => assert_eq!(rcpt.to, "\"a\\\">b\"@example.com"),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

@@ -7,18 +7,96 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::reply::{Reply, SmtpError};
 
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_LINE_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    pub size: Option<usize>,
+    pub smtputf8: bool,
+    pub eight_bit_mime: bool,
+    pub dsn: bool,
+    pub binary_mime: bool,
+    pub chunking: bool,
+    pub auth_mechanisms: Vec<String>,
+}
+
+impl ServerCapabilities {
+    fn parse(lines: &[String]) -> Self {
+        let mut capabilities = Self::default();
+        for line in lines.iter().skip(1) {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (name, rest) = match line.split_once(' ') {
+                Some((name, rest)) => (name, rest.trim()),
+                None => (line, ""),
+            };
+            match name.to_ascii_uppercase().as_str() {
+                "SIZE" => {
+                    capabilities.size = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok());
+                }
+                "SMTPUTF8" => capabilities.smtputf8 = true,
+                "8BITMIME" => capabilities.eight_bit_mime = true,
+                "DSN" => capabilities.dsn = true,
+                "BINARYMIME" => capabilities.binary_mime = true,
+                "CHUNKING" => capabilities.chunking = true,
+                "AUTH" => {
+                    capabilities.auth_mechanisms = rest
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>();
+                }
+                _ => {}
+            }
+        }
+        capabilities
+    }
+}
+
 pub struct SmtpClient<S> {
     stream: S,
     read_buffer: Vec<u8>,
     timeout: Duration,
+    max_line_size: usize,
+    capabilities: ServerCapabilities,
+    ehlo_received: bool,
 }
 
 impl SmtpClient<TcpStream> {
     pub fn connect(address: impl ToSocketAddrs) -> Result<Self, SmtpError> {
-        let stream = TcpStream::connect(address)?;
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        Ok(Self::new(stream))
+        Self::connect_with_timeout(address, DEFAULT_TIMEOUT)
+    }
+
+    pub fn connect_with_timeout(
+        address: impl ToSocketAddrs,
+        timeout: Duration,
+    ) -> Result<Self, SmtpError> {
+        let mut last_error = None;
+        for address in address.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&address, timeout) {
+                Ok(stream) => {
+                    stream.set_read_timeout(Some(timeout))?;
+                    stream.set_write_timeout(Some(timeout))?;
+                    let mut client = Self::new(stream);
+                    client.timeout = timeout;
+                    return Ok(client);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "address did not resolve to any socket",
+                )
+            })
+            .into())
     }
 }
 
@@ -27,13 +105,25 @@ impl<S: Read + Write> SmtpClient<S> {
         Self {
             stream,
             read_buffer: Vec::new(),
-            timeout: Duration::from_secs(30),
+            timeout: DEFAULT_TIMEOUT,
+            max_line_size: DEFAULT_MAX_LINE_SIZE,
+            capabilities: ServerCapabilities::default(),
+            ehlo_received: false,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    pub fn with_max_line_size(mut self, max_line_size: usize) -> Self {
+        self.max_line_size = max_line_size;
+        self
+    }
+
+    pub fn capabilities(&self) -> &ServerCapabilities {
+        &self.capabilities
     }
 
     pub fn stream(&self) -> &S {
@@ -97,14 +187,20 @@ impl<S: Read + Write> SmtpClient<S> {
     }
 
     pub fn ehlo(&mut self, name: &str) -> Result<Reply, SmtpError> {
+        let name = checked_argument(name, "EHLO name")?;
         let reply = self.command(&format!("EHLO {name}"))?;
         ensure_code(&reply, 250)?;
+        self.capabilities = ServerCapabilities::parse(&reply.lines);
+        self.ehlo_received = true;
         Ok(reply)
     }
 
     pub fn helo(&mut self, name: &str) -> Result<Reply, SmtpError> {
+        let name = checked_argument(name, "HELO name")?;
         let reply = self.command(&format!("HELO {name}"))?;
         ensure_code(&reply, 250)?;
+        self.capabilities = ServerCapabilities::default();
+        self.ehlo_received = false;
         Ok(reply)
     }
 
@@ -116,16 +212,75 @@ impl<S: Read + Write> SmtpClient<S> {
         Ok(reply)
     }
 
+    pub fn auth_login(&mut self, username: &str, secret: &str) -> Result<Reply, SmtpError> {
+        let reply = self.command("AUTH LOGIN")?;
+        if !(330..=339).contains(&reply.code) {
+            return Err(SmtpError::Protocol(format!(
+                "expected AUTH LOGIN challenge, got {reply}"
+            )));
+        }
+        let reply = self.command(&BASE64.encode(username))?;
+        if !(330..=339).contains(&reply.code) {
+            return Err(SmtpError::Protocol(format!(
+                "expected AUTH LOGIN password challenge, got {reply}"
+            )));
+        }
+        let reply = self.command(&BASE64.encode(secret))?;
+        ensure_code(&reply, 235)?;
+        Ok(reply)
+    }
+
     pub fn send_message(
         &mut self,
         from: &str,
         recipients: &[String],
         data: &[u8],
     ) -> Result<Reply, SmtpError> {
-        let reply = self.command(&format!("MAIL FROM:<{from}>"))?;
+        self.send_message_with_dsn(from, recipients, data, None, None, None)
+    }
+
+    pub fn send_message_with_dsn(
+        &mut self,
+        from: &str,
+        recipients: &[String],
+        data: &[u8],
+        ret: Option<&str>,
+        envid: Option<&str>,
+        notify: Option<&str>,
+    ) -> Result<Reply, SmtpError> {
+        let recipients = checked_recipients(recipients)?;
+        let from = checked_argument(from, "sender")?;
+        let ret = ret
+            .map(|value| checked_argument(value, "RET"))
+            .transpose()?;
+        let envid = envid
+            .map(|value| checked_argument(value, "ENVID"))
+            .transpose()?;
+        let notify = notify
+            .map(|value| checked_argument(value, "NOTIFY"))
+            .transpose()?;
+        let dsn_requested = ret.is_some() || envid.is_some() || notify.is_some();
+        if dsn_requested && (!self.ehlo_received || !self.capabilities.dsn) {
+            return Err(SmtpError::Protocol(
+                "server does not advertise DSN support".into(),
+            ));
+        }
+        let mut command = self.build_mail_from(from, &recipients, data, false)?;
+        if let Some(ret) = ret {
+            command.push_str(&format!(" RET={ret}"));
+        }
+        if let Some(envid) = envid {
+            command.push_str(&format!(" ENVID={envid}"));
+        }
+        let reply = self.command(&command)?;
         ensure_code(&reply, 250)?;
-        for recipient in recipients {
-            let reply = self.command(&format!("RCPT TO:<{recipient}>"))?;
+        for recipient in &recipients {
+            let mut command = format!("RCPT TO:<{recipient}>");
+            if let Some(notify) = notify {
+                command.push_str(&format!(" NOTIFY={notify}"));
+                command.push_str(&format!(" ORCPT=rfc822;{}", xtext_encode(recipient)));
+            }
+            let reply = self.command(&command)?;
             if !(250..260).contains(&reply.code) {
                 return Err(SmtpError::Protocol(format!(
                     "recipient {recipient} rejected: {reply}"
@@ -140,12 +295,51 @@ impl<S: Read + Write> SmtpClient<S> {
         Ok(reply)
     }
 
+    pub fn send_message_bdat(
+        &mut self,
+        from: &str,
+        recipients: &[String],
+        data: &[u8],
+    ) -> Result<Reply, SmtpError> {
+        let recipients = checked_recipients(recipients)?;
+        let from = checked_argument(from, "sender")?;
+        if self.ehlo_received && !self.capabilities.chunking {
+            return Err(SmtpError::Protocol(
+                "server does not advertise CHUNKING/BDAT support".into(),
+            ));
+        }
+        let binary = self.ehlo_received && self.capabilities.binary_mime;
+        let command = self.build_mail_from(from, &recipients, data, binary)?;
+        let reply = self.command(&command)?;
+        ensure_code(&reply, 250)?;
+        for recipient in &recipients {
+            let reply = self.command(&format!("RCPT TO:<{recipient}>"))?;
+            if !(250..260).contains(&reply.code) {
+                return Err(SmtpError::Protocol(format!(
+                    "recipient {recipient} rejected: {reply}"
+                )));
+            }
+        }
+        self.send_bdat_chunk(data.len(), true, data)
+    }
+
     pub fn send_bdat_chunk(
         &mut self,
         size: usize,
         last: bool,
         chunk: &[u8],
     ) -> Result<Reply, SmtpError> {
+        if size != chunk.len() {
+            return Err(SmtpError::Protocol(format!(
+                "BDAT size {size} does not match chunk length {}",
+                chunk.len()
+            )));
+        }
+        if self.ehlo_received && !self.capabilities.chunking {
+            return Err(SmtpError::Protocol(
+                "server does not advertise CHUNKING/BDAT support".into(),
+            ));
+        }
         let command = if last {
             format!("BDAT {size} LAST")
         } else {
@@ -188,6 +382,39 @@ impl<S: Read + Write> SmtpClient<S> {
         self.command("QUIT")
     }
 
+    fn build_mail_from(
+        &self,
+        from: &str,
+        recipients: &[&str],
+        data: &[u8],
+        binary: bool,
+    ) -> Result<String, SmtpError> {
+        if let Some(size) = self.capabilities.size {
+            if data.len() > size {
+                return Err(SmtpError::TooLarge);
+            }
+        }
+        let mut command = format!("MAIL FROM:<{from}>");
+        if self.capabilities.size.is_some() {
+            command.push_str(&format!(" SIZE={}", data.len()));
+        }
+        let needs_utf8 = !from.is_ascii() || recipients.iter().any(|value| !value.is_ascii());
+        if needs_utf8 {
+            if self.ehlo_received && !self.capabilities.smtputf8 {
+                return Err(SmtpError::Protocol(
+                    "server does not advertise SMTPUTF8 support".into(),
+                ));
+            }
+            command.push_str(" SMTPUTF8");
+        }
+        if binary {
+            command.push_str(" BODY=BINARYMIME");
+        } else if self.capabilities.eight_bit_mime && data.iter().any(|byte| *byte >= 0x80) {
+            command.push_str(" BODY=8BITMIME");
+        }
+        Ok(command)
+    }
+
     fn write_all(&mut self, bytes: &[u8]) -> Result<(), SmtpError> {
         self.stream.write_all(bytes)?;
         Ok(())
@@ -197,9 +424,15 @@ impl<S: Read + Write> SmtpClient<S> {
         let mut bytes = Vec::new();
         loop {
             if let Some(position) = self.read_buffer.iter().position(|byte| *byte == b'\n') {
+                if position + 1 > self.max_line_size {
+                    return Err(SmtpError::Protocol("reply line too long".into()));
+                }
                 bytes.extend_from_slice(&self.read_buffer[..=position]);
                 self.read_buffer.drain(..=position);
                 break;
+            }
+            if self.read_buffer.len() > self.max_line_size {
+                return Err(SmtpError::Protocol("reply line too long".into()));
             }
             let mut chunk = [0u8; 1024];
             let read = self.stream.read(&mut chunk)?;
@@ -207,9 +440,6 @@ impl<S: Read + Write> SmtpClient<S> {
                 return Err(SmtpError::Protocol("connection closed".into()));
             }
             self.read_buffer.extend_from_slice(&chunk[..read]);
-            if self.read_buffer.len() > self.timeout.as_secs() as usize * 1024 * 64 {
-                return Err(SmtpError::Protocol("reply line too long".into()));
-            }
         }
         while bytes
             .last()
@@ -219,6 +449,34 @@ impl<S: Read + Write> SmtpClient<S> {
         }
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
+}
+
+fn checked_argument<'a>(value: &'a str, label: &str) -> Result<&'a str, SmtpError> {
+    if value.contains(['\r', '\n']) {
+        return Err(SmtpError::Protocol(format!(
+            "{label} must not contain CR or LF"
+        )));
+    }
+    Ok(value)
+}
+
+fn checked_recipients<'a>(recipients: &'a [String]) -> Result<Vec<&'a str>, SmtpError> {
+    recipients
+        .iter()
+        .map(|recipient| checked_argument(recipient, "recipient"))
+        .collect()
+}
+
+fn xtext_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if (0x21..=0x7e).contains(&byte) && !matches!(byte, b'=' | b'+') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("={byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn ensure_code(reply: &Reply, expected: u16) -> Result<(), SmtpError> {
@@ -290,6 +548,14 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bdat_size_mismatch() {
+        let mut client = client_with_replies(VecDeque::new());
+        let error = client.send_bdat_chunk(4, true, b"abc").unwrap_err();
+        assert!(error.to_string().contains("does not match"));
+        assert!(client.stream().output.is_empty());
+    }
+
+    #[test]
     fn sends_dot_stuffed_message() {
         let mut client = client_with_replies(VecDeque::from([
             "220 hello\r\n",
@@ -311,5 +577,206 @@ mod tests {
         assert!(output.contains("MAIL FROM:<a@example.com>"));
         assert!(output.contains("..hello\r\n"));
         assert!(output.ends_with(".\r\n"));
+    }
+
+    #[test]
+    fn parses_ehlo_capabilities() {
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250-SIZE 1024\r\n",
+            "250-SMTPUTF8\r\n",
+            "250-8BITMIME\r\n",
+            "250-DSN\r\n",
+            "250-BINARYMIME\r\n",
+            "250-CHUNKING\r\n",
+            "250 AUTH PLAIN LOGIN\r\n",
+        ]));
+        assert_eq!(client.read_reply().unwrap().code, 220);
+        client.ehlo("client.example").unwrap();
+        let capabilities = client.capabilities();
+        assert_eq!(capabilities.size, Some(1024));
+        assert!(capabilities.smtputf8);
+        assert!(capabilities.eight_bit_mime);
+        assert!(capabilities.dsn);
+        assert!(capabilities.binary_mime);
+        assert!(capabilities.chunking);
+        assert_eq!(capabilities.auth_mechanisms, vec!["PLAIN", "LOGIN"]);
+    }
+
+    #[test]
+    fn uses_capabilities_for_size_and_smtputf8() {
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250-SIZE 4\r\n",
+            "250 SMTPUTF8\r\n",
+        ]));
+        client.read_reply().unwrap();
+        client.ehlo("client.example").unwrap();
+        let error = client
+            .send_message("a@example.com", &["b@example.com".into()], b"12345")
+            .unwrap_err();
+        assert!(matches!(error, SmtpError::TooLarge));
+
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250-SIZE 100\r\n",
+            "250 SMTPUTF8\r\n",
+            "250 ok\r\n",
+            "250 ok\r\n",
+            "354 go\r\n",
+            "250 accepted\r\n",
+        ]));
+        client.read_reply().unwrap();
+        client.ehlo("client.example").unwrap();
+        client
+            .send_message("юзер@example.com", &["b@example.com".into()], b"hi")
+            .unwrap();
+        let output = String::from_utf8_lossy(&client.stream().output);
+        assert!(output.contains("MAIL FROM:<юзер@example.com> SIZE=2 SMTPUTF8"));
+    }
+
+    #[test]
+    fn sends_8bitmime_body_parameter() {
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250-8BITMIME\r\n",
+            "250 ok\r\n",
+            "250 ok\r\n",
+            "250 ok\r\n",
+            "354 go\r\n",
+            "250 accepted\r\n",
+        ]));
+        client.read_reply().unwrap();
+        client.ehlo("client.example").unwrap();
+        client
+            .send_message("a@example.com", &["b@example.com".into()], b"caf\xc3\xa9")
+            .unwrap();
+        let output = String::from_utf8_lossy(&client.stream().output);
+        assert!(output.contains(" BODY=8BITMIME"));
+    }
+
+    #[test]
+    fn dsn_requires_capability_and_adds_parameters() {
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250-DSN\r\n",
+            "250 ok\r\n",
+            "250 ok\r\n",
+            "250 ok\r\n",
+            "354 go\r\n",
+            "250 accepted\r\n",
+        ]));
+        client.read_reply().unwrap();
+        client.ehlo("client.example").unwrap();
+        client
+            .send_message_with_dsn(
+                "a@example.com",
+                &["b@example.com".into()],
+                b"hi",
+                Some("FULL"),
+                Some("abc"),
+                Some("FAILURE"),
+            )
+            .unwrap();
+        let output = String::from_utf8_lossy(&client.stream().output);
+        assert!(output.contains("RET=FULL ENVID=abc"));
+        assert!(output.contains("NOTIFY=FAILURE ORCPT=rfc822;b@example.com"));
+
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250 SIZE 10\r\n",
+        ]));
+        client.read_reply().unwrap();
+        client.ehlo("client.example").unwrap();
+        let error = client
+            .send_message_with_dsn(
+                "a@example.com",
+                &["b@example.com".into()],
+                b"hi",
+                Some("FULL"),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("DSN"));
+    }
+
+    #[test]
+    fn sends_binarymime_over_bdat() {
+        let mut client = client_with_replies(VecDeque::from([
+            "220 hello\r\n",
+            "250-localhost\r\n",
+            "250-SIZE 100\r\n",
+            "250-BINARYMIME\r\n",
+            "250 CHUNKING\r\n",
+            "250 ok\r\n",
+            "250 ok\r\n",
+            "250 accepted\r\n",
+        ]));
+        client.read_reply().unwrap();
+        client.ehlo("client.example").unwrap();
+        client
+            .send_message_bdat("a@example.com", &["b@example.com".into()], b"\0\x01")
+            .unwrap();
+        let output = client.into_inner().output;
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("BODY=BINARYMIME"));
+        assert!(output.ends_with(b"BDAT 2 LAST\r\n\0\x01"));
+    }
+
+    #[test]
+    fn auth_login_flow() {
+        let username = BASE64.encode("alice");
+        let secret = BASE64.encode("secret");
+        let mut client = client_with_replies(VecDeque::from([
+            "334 VXNlcm5hbWU6\r\n",
+            "334 UGFzc3dvcmQ6\r\n",
+            "235 ok\r\n",
+        ]));
+        client.auth_login("alice", "secret").unwrap();
+        let output = String::from_utf8_lossy(&client.stream().output);
+        assert!(output.starts_with("AUTH LOGIN\r\n"));
+        assert!(output.contains(&username));
+        assert!(output.contains(&secret));
+    }
+
+    #[test]
+    fn rejects_crlf_in_arguments() {
+        let mut client = client_with_replies(VecDeque::new());
+        assert!(client.ehlo("client\r\nMAIL FROM:<x@example.com>").is_err());
+        assert!(
+            client
+                .send_message("a@example.com\r\nRCPT TO:<x@example.com>", &[], b"")
+                .is_err()
+        );
+        assert!(
+            client
+                .send_message("a@example.com", &["b@example.com\n".into()], b"")
+                .is_err()
+        );
+        assert!(client.stream().output.is_empty());
+    }
+
+    #[test]
+    fn read_line_does_not_treat_timeout_as_byte_limit() {
+        let mut client = client_with_replies(VecDeque::from(["250 ok\r\n"]))
+            .with_timeout(Duration::from_secs(0));
+        let reply = client.read_reply().unwrap();
+        assert_eq!(reply.code, 250);
+        assert_eq!(reply.lines[0], "ok");
+    }
+
+    #[test]
+    fn enforces_max_line_size() {
+        let mut client =
+            client_with_replies(VecDeque::from(["250 something long\r\n"])).with_max_line_size(8);
+        let error = client.read_reply().unwrap_err();
+        assert!(error.to_string().contains("too long"));
     }
 }
