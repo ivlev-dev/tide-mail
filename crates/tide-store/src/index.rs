@@ -376,6 +376,7 @@ impl SearchIndex {
         self.by_id.insert(doc_id_value, doc_id);
         self.active_docs += 1;
         self.total_length += length as u64;
+        self.maybe_compact_slots();
     }
 
     pub fn delete(&mut self, id: &str) {
@@ -388,6 +389,44 @@ impl SearchIndex {
                     self.total_length = self.total_length.saturating_sub(u64::from(slot.length));
                 }
             }
+        }
+        self.maybe_compact_slots();
+    }
+
+    fn maybe_compact_slots(&mut self) {
+        if self.slots.len() <= self.active_docs as usize * 2 + 1024 {
+            return;
+        }
+        let old = std::mem::take(&mut self.slots);
+        let mut mapping = vec![None; old.len()];
+        let mut slots = Vec::with_capacity(self.active_docs as usize);
+        for (index, slot) in old.into_iter().enumerate() {
+            if slot.deleted {
+                continue;
+            }
+            mapping[index] = Some(slots.len() as u32);
+            slots.push(slot);
+        }
+        self.slots = slots;
+        for doc_id in self.by_id.values_mut() {
+            if let Some(mapped) = mapping.get(*doc_id as usize).copied().flatten() {
+                *doc_id = mapped;
+            }
+        }
+        for shard in &mut self.subject_terms.shards {
+            remap_postings(shard, &mapping);
+        }
+        for shard in &mut self.body_terms.shards {
+            remap_postings(shard, &mapping);
+        }
+        for shard in &mut self.from_terms.shards {
+            remap_postings(shard, &mapping);
+        }
+        for shard in &mut self.to_terms.shards {
+            remap_postings(shard, &mapping);
+        }
+        for shard in &mut self.cc_terms.shards {
+            remap_postings(shard, &mapping);
         }
     }
 
@@ -739,6 +778,17 @@ fn add_terms(target: &mut Postings, doc_id: u32, terms: Vec<(Arc<str>, u32)>) {
     for (term, tf) in terms {
         target.push(term.as_ref(), Posting { doc: doc_id, tf });
     }
+}
+
+fn remap_postings(map: &mut ahash::AHashMap<String, Vec<Posting>>, mapping: &[Option<u32>]) {
+    for postings in map.values_mut() {
+        postings.retain(|posting| mapping[posting.doc as usize].is_some());
+        for posting in postings.iter_mut() {
+            posting.doc = mapping[posting.doc as usize].expect("retained above");
+        }
+        postings.sort_by_key(|posting| posting.doc);
+    }
+    map.retain(|_, postings| !postings.is_empty());
 }
 
 fn tf(map: &Postings, term: &str, doc_id: u32) -> u32 {
@@ -1657,6 +1707,27 @@ mod tests {
         let (hits, total) = index.search_page(&SearchQuery::new().text("invoice").limit(1));
         assert_eq!(hits.len(), 1);
         assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn compacts_deleted_slots() {
+        let mut index = SearchIndex::new();
+        for id in 0..4000 {
+            index.insert(&message(
+                &id.to_string(),
+                "a",
+                "invoice",
+                "payment terms and project update",
+            ));
+        }
+        for id in 0..3000 {
+            index.delete(&id.to_string());
+        }
+        assert!(index.slots.len() < 1500);
+        let hits = index.search(&SearchQuery::new().text("invoice"));
+        assert_eq!(hits.len(), 50);
+        assert!(index.get("3999").is_some());
+        assert!(index.get("0").is_none());
     }
 
     #[test]

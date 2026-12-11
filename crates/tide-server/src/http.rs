@@ -930,27 +930,22 @@ async fn route(
             if let Some(ref mailbox) = request.mailbox {
                 query = query.mailbox(mailbox.clone());
             }
-            let stats = app.db.account_stats(&account.id);
-            let total = request
-                .mailbox
-                .as_deref()
-                .and_then(|mailbox| stats.mailboxes.get(mailbox))
-                .map_or(stats.total, |mailbox| {
-                    if request.unread_only {
-                        mailbox.unread
-                    } else {
-                        mailbox.total
-                    }
-                });
-            let (hits, _) = app.db.search_page(&query);
+            let (hits, total) = app.db.search_page(&query);
             let messages = hits
                 .iter()
                 .filter_map(|hit| app.db.get_message_meta(&hit.id))
                 .map(|meta| doc_meta_to_proto(&meta))
                 .collect::<Vec<_>>();
-            send_proto(conn, 200, ListResponse { messages, total })
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))
+            send_proto(
+                conn,
+                200,
+                ListResponse {
+                    messages,
+                    total: total as u64,
+                },
+            )
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))
         }
         ("POST", "/v1/messages/get") => {
             let request = GetMessageRequest::decode(&request.body)
