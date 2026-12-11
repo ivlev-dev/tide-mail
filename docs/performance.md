@@ -90,6 +90,7 @@ multi-account concurrent messages=16000 append=127ms (126085/s)
 4. **`from`/`to`/`cc` больше не дублируются** строкой и `Vec<Address>`; строка собирается только для выдачи top-k.
 5. **Snippets on demand:** индекс не хранит body; поиск с текстом декодирует до `limit` сообщений для сниппетов. Это trade-off: RAM ниже, latency поиска зависит от размера письма.
 6. **Stats инкрементальные:** `total`/`unread` по mailbox обновляются при insert/flags/move/delete, `account_stats` больше не сканирует индекс (100k: ~12 мс → ~5 мкс).
+7. **Буферы keep-alive:** после крупного HTTP/SMTP/sync-запроса `BufferedConn` освобождает буфер до 64 КБ. Раньше соединение могло удерживать до 64 МБ capacity на каждое keep-alive-соединение.
 
 Поиск/list после изменений (50k писем): `search` ~10.8 мс, `list100` ~9.6 мс. До изменений: `search` ~11.1 мс. Ingest/append не ухудшился.
 
