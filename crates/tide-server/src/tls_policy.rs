@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,18 +38,22 @@ impl MtaStsCache {
         })
     }
 
-    pub fn check(&self, domain: &str, mx_hosts: &[String], tls: bool) -> Result<bool, String> {
+    pub fn policy_mode(
+        &self,
+        domain: &str,
+        mx_hosts: &[String],
+        tls: bool,
+    ) -> Result<MtaStsMode, String> {
         if !self.enabled {
-            return Ok(false);
+            return Ok(MtaStsMode::None);
         }
-        let policy = self.policy(domain)?;
-        let Some(policy) = policy else {
-            return Ok(false);
+        let Some(policy) = self.policy(domain)? else {
+            return Ok(MtaStsMode::None);
         };
         if policy.mode == MtaStsMode::None {
-            return Ok(false);
+            return Ok(MtaStsMode::None);
         }
-        if !tls {
+        if !tls && policy.mode == MtaStsMode::Enforce {
             return Err(format!("MTA-STS policy for {domain} requires TLS"));
         }
         if policy.mode == MtaStsMode::Enforce
@@ -58,7 +63,7 @@ impl MtaStsCache {
                 "MTA-STS policy for {domain} does not authorize MX hosts"
             ));
         }
-        Ok(policy.mode == MtaStsMode::Enforce)
+        Ok(policy.mode)
     }
 
     fn policy(&self, domain: &str) -> Result<Option<Policy>, String> {
@@ -132,41 +137,81 @@ fn now_secs() -> i64 {
 }
 
 fn matches_mx(patterns: &[String], host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     patterns.iter().any(|pattern| {
+        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
         if let Some(suffix) = pattern.strip_prefix("*.") {
-            host.ends_with(suffix)
+            host.strip_suffix(suffix).is_some_and(|prefix| {
+                prefix
+                    .strip_suffix('.')
+                    .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+            })
         } else {
-            pattern.eq_ignore_ascii_case(host)
+            pattern == host
         }
     })
+}
+
+const MAX_STS_BODY: usize = 64 * 1024;
+const MAX_STS_MAX_AGE: u64 = 24 * 3600;
+
+fn sts_txt_id(records: &[String]) -> Result<Option<String>, String> {
+    for value in records {
+        let mut version = false;
+        let mut id: Option<String> = None;
+        for part in value.split(';') {
+            let (name, raw) = part.split_once('=').unwrap_or((part, ""));
+            let name = name.trim().to_ascii_lowercase();
+            match name.as_str() {
+                "v" => version = raw.trim().eq_ignore_ascii_case("STSv1"),
+                "id" => {
+                    let value = raw.trim();
+                    if !value.is_empty() {
+                        id = Some(value.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if version {
+            return id
+                .map(Some)
+                .ok_or_else(|| "MTA-STS TXT record is missing id".to_string());
+        }
+    }
+    Ok(None)
 }
 
 fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
     let txt = match lookup_txt(&format!("_mta-sts.{domain}")) {
         Ok(txt) => txt,
-        Err(error)
-            if error.to_ascii_lowercase().contains("no records")
-                || error.to_ascii_lowercase().contains("nxdomain") =>
-        {
-            return Ok(None);
-        }
         Err(error) => return Err(format!("MTA-STS TXT lookup failed: {error}")),
     };
-    if !txt.iter().any(|value| value.contains("v=STSv1")) {
+    let Some(_id) = sts_txt_id(&txt)? else {
         return Ok(None);
-    }
+    };
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|error| error.to_string())?;
-    let response = client
+    let mut response = client
         .get(format!("https://mta-sts.{domain}/.well-known/mta-sts.txt"))
         .send()
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
         return Err(format!("MTA-STS HTTP {}", response.status()));
     }
-    let body = response.text().map_err(|error| error.to_string())?;
+    let mut body = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_STS_BODY as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| error.to_string())?;
+    if body.len() > MAX_STS_BODY {
+        return Err("MTA-STS policy response is too large".to_string());
+    }
+    let body = String::from_utf8(body).map_err(|error| error.to_string())?;
     let mut mode = MtaStsMode::None;
     let mut mx = Vec::new();
     let mut max_age = 3600u64;
@@ -187,15 +232,17 @@ fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
     Ok(Some(Policy {
         mode,
         mx,
-        expires_at: now_secs() + max_age.min(2_592_000) as i64,
+        expires_at: now_secs() + max_age.min(MAX_STS_MAX_AGE) as i64,
     }))
 }
 
 fn lookup_txt(name: &str) -> Result<Vec<String>, String> {
     let resolver = crate::runtime::resolver();
-    let lookup = crate::runtime::shared()
-        .block_on(resolver.txt_lookup(name))
-        .map_err(|error| error.to_string())?;
+    let lookup = match crate::runtime::shared().block_on(resolver.txt_lookup(name)) {
+        Ok(lookup) => lookup,
+        Err(error) if error.is_no_records_found() => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
     Ok(lookup
         .answers()
         .iter()
@@ -214,22 +261,22 @@ pub struct DaneRecord {
     pub data: Vec<u8>,
 }
 
-pub fn lookup_dane(host: &str) -> Result<Vec<DaneRecord>, String> {
+#[derive(Debug, Clone)]
+pub enum DaneLookup {
+    Records(Vec<DaneRecord>),
+    NoRecords,
+    NxDomain,
+}
+
+pub fn lookup_dane(host: &str) -> Result<DaneLookup, String> {
     let resolver = crate::runtime::resolver();
     let lookup = match crate::runtime::shared().block_on(resolver.lookup(host, RecordType::TLSA)) {
         Ok(lookup) => lookup,
-        Err(error)
-            if error
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("no records")
-                || error.to_string().to_ascii_lowercase().contains("nxdomain") =>
-        {
-            return Ok(Vec::new());
-        }
+        Err(error) if error.is_nx_domain() => return Ok(DaneLookup::NxDomain),
+        Err(error) if error.is_no_records_found() => return Ok(DaneLookup::NoRecords),
         Err(error) => return Err(error.to_string()),
     };
-    Ok(lookup
+    let records = lookup
         .answers()
         .iter()
         .filter_map(|record| match &record.data {
@@ -241,7 +288,12 @@ pub fn lookup_dane(host: &str) -> Result<Vec<DaneRecord>, String> {
             }),
             _ => None,
         })
-        .collect())
+        .collect::<Vec<_>>();
+    if records.is_empty() {
+        Ok(DaneLookup::NoRecords)
+    } else {
+        Ok(DaneLookup::Records(records))
+    }
 }
 
 #[cfg(test)]
@@ -417,7 +469,63 @@ mod tests {
     fn matches_wildcard_mx() {
         assert!(matches_mx(&["mx.example.com".into()], "MX.EXAMPLE.COM"));
         assert!(matches_mx(&["*.example.com".into()], "mx.example.com"));
+        assert!(!matches_mx(&["*.example.com".into()], "evilexample.com"));
+        assert!(!matches_mx(&["*.example.com".into()], "a.b.example.com"));
+        assert!(!matches_mx(&["*.example.com".into()], "example.com"));
         assert!(!matches_mx(&["mx.example.com".into()], "evil.example.com"));
+    }
+
+    #[test]
+    fn validates_sts_txt_version_and_id() {
+        assert_eq!(
+            sts_txt_id(&["v=STSv1; id=20240101".to_string()]).unwrap(),
+            Some("20240101".to_string())
+        );
+        assert!(sts_txt_id(&["v=STSv1".to_string()]).is_err());
+        assert_eq!(sts_txt_id(&["v=spf1".to_string()]).unwrap(), None);
+        assert_eq!(sts_txt_id(&[]).unwrap(), None);
+    }
+
+    #[test]
+    fn testing_mode_without_tls_does_not_block() {
+        let cache = MtaStsCache::new(true, None);
+        cache.policies.write().insert(
+            "example.com".to_string(),
+            Policy {
+                mode: MtaStsMode::Testing,
+                mx: vec!["mx.example.com".into()],
+                expires_at: now_secs() + 60,
+            },
+        );
+        assert_eq!(
+            cache
+                .policy_mode("example.com", &["mx.other.com".into()], false)
+                .unwrap(),
+            MtaStsMode::Testing
+        );
+    }
+
+    #[test]
+    fn enforce_mode_requires_tls() {
+        let cache = MtaStsCache::new(true, None);
+        cache.policies.write().insert(
+            "example.com".to_string(),
+            Policy {
+                mode: MtaStsMode::Enforce,
+                mx: vec!["mx.example.com".into()],
+                expires_at: now_secs() + 60,
+            },
+        );
+        assert!(
+            cache
+                .policy_mode("example.com", &["mx.example.com".into()], false)
+                .is_err()
+        );
+        assert!(
+            cache
+                .policy_mode("example.com", &["mx.other.com".into()], true)
+                .is_err()
+        );
     }
 
     #[test]

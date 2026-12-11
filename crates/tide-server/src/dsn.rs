@@ -72,11 +72,7 @@ fn build_delivery_dsn(
     };
     let date = mail_parser::DateTime::from_timestamp(now).to_rfc822();
     let boundary = format!("----tide-dsn-{}", now);
-    let message_id = if job.message_id.is_empty() {
-        "<unknown@tide>".to_string()
-    } else {
-        format!("<{}@tide>", job.message_id)
-    };
+    let message_id = original_message_id(job);
     let mut out = Vec::new();
     out.extend_from_slice(
         format!(
@@ -214,18 +210,66 @@ fn deliver_by_deadline(job: &OutboundJob) -> Option<i64> {
         .next()?
         .parse::<i64>()
         .ok()?;
-    Some(job.created_at.max(0).saturating_add(seconds))
+    let base = if job.created_at > 0 {
+        job.created_at
+    } else {
+        now_millis() / 1000
+    };
+    Some(base.saturating_add(seconds))
+}
+
+fn original_message_id(job: &OutboundJob) -> String {
+    if !job.message_id.is_empty() {
+        return format!("<{}@tide>", job.message_id);
+    }
+    if let Some(value) = header_value(&job.raw, b"message-id") {
+        return normalize_message_id(&value);
+    }
+    if let Some(value) = header_value(&job.raw, b"x-tide-queue-id") {
+        return format!("<{}@tide>", value);
+    }
+    "<unknown@tide>".to_string()
+}
+
+fn normalize_message_id(value: &str) -> String {
+    let value = value.trim();
+    if value.starts_with('<') && value.ends_with('>') {
+        value.to_string()
+    } else {
+        format!("<{value}>")
+    }
+}
+
+fn header_value(raw: &[u8], name: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((header, value)) = line.split_once(':') else {
+            continue;
+        };
+        if header.as_bytes().eq_ignore_ascii_case(name) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn build_success_dsn(job: &OutboundJob, hostname: &str) -> Vec<u8> {
     let now = now_millis() / 1000;
     let date = mail_parser::DateTime::from_timestamp(now).to_rfc822();
-    let boundary = format!("----tide-dsn-ok-{now}");
-    let message_id = if job.message_id.is_empty() {
-        "<unknown@tide>".to_string()
+    let arrived = if job.created_at > 0 {
+        job.created_at
     } else {
-        format!("<{}@tide>", job.message_id)
+        now
     };
+    let boundary = format!("----tide-dsn-ok-{now}");
+    let message_id = original_message_id(job);
     let mut out = Vec::new();
     out.extend_from_slice(
         format!(
@@ -265,7 +309,7 @@ pub fn build_success_dsn(job: &OutboundJob, hostname: &str) -> Vec<u8> {
              Status: 2.0.0\r\n\
              Original-Message-ID: {message_id}\r\n",
             job.id,
-            mail_parser::DateTime::from_timestamp(job.created_at.max(0)).to_rfc822(),
+            mail_parser::DateTime::from_timestamp(arrived).to_rfc822(),
             job.to,
             job.orcpt
                 .as_ref()
@@ -368,6 +412,45 @@ mod tests {
         assert!(text.contains("Last-Attempt-Date:"));
         assert!(text.contains("Final-Log-ID: log-1"));
         assert!(text.contains("Will-Retry-Until:"));
+    }
+
+    #[test]
+    fn falls_back_to_raw_message_id() {
+        let mut job = job();
+        job.message_id.clear();
+        job.raw = b"From: x@example.com\r\nMessage-ID: <raw-1@example.com>\r\n\r\nbody".to_vec();
+        let dsn = build_failure_dsn(&job, "mail.local", "timeout");
+        let text = String::from_utf8_lossy(&dsn);
+        assert!(text.contains("Original-Message-ID: <raw-1@example.com>"));
+    }
+
+    #[test]
+    fn falls_back_to_queue_id_header() {
+        let mut job = job();
+        job.message_id.clear();
+        job.raw = b"X-Tide-Queue-ID: q-1\r\n\r\nbody".to_vec();
+        let dsn = build_failure_dsn(&job, "mail.local", "timeout");
+        let text = String::from_utf8_lossy(&dsn);
+        assert!(text.contains("Original-Message-ID: <q-1@tide>"));
+    }
+
+    #[test]
+    fn success_dsn_uses_current_time_when_created_at_is_zero() {
+        let mut job = job();
+        job.created_at = 0;
+        let dsn = build_success_dsn(&job, "mail.local");
+        let text = String::from_utf8_lossy(&dsn);
+        assert!(text.contains("Arrival-Date:"));
+        assert!(!text.contains("1970"));
+    }
+
+    #[test]
+    fn deliver_by_deadline_uses_current_time_without_created_at() {
+        let mut job = job();
+        job.created_at = 0;
+        job.deliver_by = Some("3600;R".into());
+        let deadline = deliver_by_deadline(&job).unwrap();
+        assert!(deadline >= now_millis() / 1000 - 1);
     }
 
     #[test]

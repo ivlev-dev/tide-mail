@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::config::DkimSettings;
 use crate::reporting::Reports;
-use crate::tls_policy::MtaStsCache;
+use crate::tls_policy::{DaneLookup, MtaStsCache, MtaStsMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundJob {
@@ -312,6 +312,42 @@ fn retry_delay_secs(attempt: u32) -> u64 {
     (60u64 << shift).min(4 * 3600)
 }
 
+fn next_attempt_at(job: &OutboundJob) -> Option<i64> {
+    if job.attempts == 0 {
+        return None;
+    }
+    let last = job.last_attempt_at?;
+    Some(last.saturating_add(retry_delay_secs(job.attempts) as i64))
+}
+
+fn retry_until(job: &OutboundJob) -> Option<i64> {
+    let created = if job.created_at > 0 {
+        job.created_at
+    } else {
+        now_secs()
+    };
+    let limit = created.saturating_add(MAX_JOB_AGE_SECS);
+    Some(match deliver_deadline(job) {
+        Some(deadline) => deadline.min(limit),
+        None => limit,
+    })
+}
+
+fn is_permanent_reply(code: u16) -> bool {
+    (500..600).contains(&code)
+}
+
+fn policy_type_for(dane: bool, mta_sts: MtaStsMode) -> &'static str {
+    if dane {
+        return "dane";
+    }
+    match mta_sts {
+        MtaStsMode::Enforce => "sts",
+        MtaStsMode::Testing => "sts-testing",
+        MtaStsMode::None => "smtp-tls",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver_with_retry(
     hostname: &str,
@@ -328,6 +364,12 @@ fn deliver_with_retry(
     job: &OutboundJob,
 ) {
     let now = now_secs();
+    if let Some(next) = next_attempt_at(job) {
+        if now < next {
+            delays.schedule(job.clone(), Duration::from_secs((next - now).max(1) as u64));
+            return;
+        }
+    }
     if let Some(release) = release_at(job) {
         if now < release {
             delays.schedule(
@@ -347,24 +389,27 @@ fn deliver_with_retry(
                 job,
                 "delivery time expired",
                 "5.4.7",
-                true,
             );
             return;
         }
     }
     let raw = match dkim {
-        Some(settings) => crate::email_auth::sign_outbound(
+        Some(settings) => match crate::email_auth::sign_outbound(
             settings,
             hostname,
             &job.from,
             std::slice::from_ref(&job.to),
             &job.raw,
             authenticator,
-        )
-        .unwrap_or_else(|error| {
-            eprintln!("outbound signing {} -> {}: {error}", job.from, job.to);
-            job.raw.clone()
-        }),
+        ) {
+            Ok(signed) => signed,
+            Err(error) => {
+                eprintln!("outbound signing {} -> {}: {error}", job.from, job.to);
+                let reason = format!("message signing failed: {error}");
+                fail_permanently(hostname, dsn_enabled, dir, sender, job, &reason, "5.7.0");
+                return;
+            }
+        },
         None => job.raw.clone(),
     };
     let attempt = job.attempts.saturating_add(1);
@@ -379,7 +424,6 @@ fn deliver_with_retry(
                     job,
                     "delivery time expired",
                     "5.4.7",
-                    true,
                 );
                 return;
             }
@@ -439,14 +483,17 @@ fn deliver_with_retry(
                 now_secs()
             };
             let age = now_secs().saturating_sub(created);
-            if age < MAX_JOB_AGE_SECS {
-                let mut retry = job.clone();
-                retry.attempts = attempt;
-                retry.remote_mta = Some(failure.host);
-                retry.last_local_ip = Some(failure.local_ip);
-                retry.last_attempt_at = Some(now_secs());
-                retry.final_log_id = Some(retry.id.clone());
-                retry.will_retry_until = deliver_deadline(job);
+            let mut attempted = job.clone();
+            attempted.attempts = attempt;
+            attempted.remote_mta = Some(failure.host.clone());
+            attempted.last_local_ip = Some(failure.local_ip.clone());
+            attempted.last_attempt_at = Some(now_secs());
+            attempted.final_log_id = Some(attempted.id.clone());
+            attempted.will_retry_until = retry_until(job);
+            if let Some(reports) = reports {
+                record_tls_failure(reports, &attempted, &failure.message, failure.policy_type);
+            }
+            if !failure.permanent && age < MAX_JOB_AGE_SECS {
                 let notify = job.notify.as_deref().unwrap_or("");
                 let suppress_dsn = notify.split(',').any(|value| value == "NEVER")
                     || (!notify.is_empty() && !notify.split(',').any(|value| value == "FAILURE"));
@@ -460,32 +507,33 @@ fn deliver_with_retry(
                     send_dsn(
                         dir,
                         sender,
-                        &retry,
-                        crate::dsn::build_delayed_dsn(&retry, hostname),
+                        &attempted,
+                        crate::dsn::build_delayed_dsn(&attempted, hostname),
                     );
                 }
+                let retry = match write_job(dir, attempted.clone()) {
+                    Some(job) => job,
+                    None => {
+                        eprintln!("outbound {}: cannot persist retry state", job.id);
+                        attempted
+                    }
+                };
                 delays.schedule(retry, Duration::from_secs(retry_delay_secs(attempt)));
                 return;
             }
-            let mut failed_job = job.clone();
-            failed_job.attempts = attempt;
-            failed_job.remote_mta = Some(failure.host);
-            failed_job.last_local_ip = Some(failure.local_ip);
-            failed_job.last_attempt_at = Some(now_secs());
-            failed_job.final_log_id = Some(failed_job.id.clone());
-            failed_job.will_retry_until = deliver_deadline(job);
-            if let Some(reports) = reports {
-                record_tls_failure(reports, &failed_job, &failure.message);
-            }
+            let reason = if failure.permanent {
+                failure.message.as_str()
+            } else {
+                "delivery attempt failed"
+            };
             fail_permanently(
                 hostname,
                 dsn_enabled,
                 dir,
                 sender,
-                &failed_job,
-                "delivery attempt failed",
+                &attempted,
+                reason,
                 "5.0.0",
-                false,
             );
         }
     }
@@ -523,8 +571,7 @@ fn record_tls_success(
     reports: &Reports,
     job: &OutboundJob,
     host: &str,
-    require_tls: bool,
-    dane: bool,
+    policy_type: &str,
     local_ip: &str,
 ) {
     let Some(domain) = job.to.rsplit_once('@').map(|(_, domain)| domain) else {
@@ -539,26 +586,24 @@ fn record_tls_success(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect::<Vec<_>>();
-    let policy_type = if dane {
-        "dane"
-    } else if require_tls {
-        "sts"
-    } else {
-        "smtp-tls"
-    };
     reports.record_tls_success(domain, &destinations, policy_type, local_ip, host);
 }
 
-fn record_tls_failure(reports: &Reports, job: &OutboundJob, error: &str) {
+fn record_tls_failure(
+    reports: &Reports,
+    job: &OutboundJob,
+    error: &str,
+    policy_type: &'static str,
+) {
     let lower = error.to_ascii_lowercase();
     let (policy_type, result_type) = if lower.contains("mta-sts") {
         ("sts", "sts-policy-fetch-error")
     } else if lower.contains("starttls is not offered") {
-        ("smtp-tls", "starttls-not-supported")
+        (policy_type, "starttls-not-supported")
     } else if lower.contains("certificate") {
-        ("smtp-tls", "certificate-error")
+        (policy_type, "certificate-error")
     } else if lower.contains("tls") || lower.contains("handshake") || lower.contains("dane") {
-        ("smtp-tls", "tls-connection-failure")
+        (policy_type, "tls-connection-failure")
     } else {
         return;
     };
@@ -601,12 +646,10 @@ fn fail_permanently(
     job: &OutboundJob,
     reason: &str,
     status: &str,
-    force_remove: bool,
 ) {
     let notify = job.notify.as_deref().unwrap_or("");
     let suppress_dsn = notify.split(',').any(|value| value == "NEVER")
         || (!notify.is_empty() && !notify.split(',').any(|value| value == "FAILURE"));
-    let mut reported = false;
     if dsn_enabled
         && !job.dsn
         && !job.from.is_empty()
@@ -638,13 +681,10 @@ fn fail_permanently(
         };
         if let Some(dsn_job) = write_job(dir, dsn_job) {
             let _ = sender.send(dsn_job);
-            reported = true;
         }
     }
-    if force_remove || reported {
-        let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
-        sync_dir(dir);
-    }
+    let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
+    sync_dir(dir);
 }
 
 fn sync_dir(dir: &Path) {
@@ -670,10 +710,13 @@ fn write_job(dir: &Path, mut job: OutboundJob) -> Option<OutboundJob> {
     Some(job)
 }
 
+#[derive(Clone)]
 struct DeliverFailure {
     host: String,
     local_ip: String,
     message: String,
+    permanent: bool,
+    policy_type: &'static str,
 }
 
 impl DeliverFailure {
@@ -682,6 +725,27 @@ impl DeliverFailure {
             host: host.to_string(),
             local_ip: local_ip.to_string(),
             message: message.into(),
+            permanent: false,
+            policy_type: "smtp-tls",
+        }
+    }
+
+    fn reply(host: &str, local_ip: &str, code: u16, message: impl Into<String>) -> Self {
+        Self {
+            permanent: is_permanent_reply(code),
+            ..Self::new(host, local_ip, message)
+        }
+    }
+
+    fn with_policy_type(mut self, policy_type: &'static str) -> Self {
+        self.policy_type = policy_type;
+        self
+    }
+
+    fn from_send(host: &str, local_ip: &str, error: SendError) -> Self {
+        Self {
+            permanent: error.permanent,
+            ..Self::new(host, local_ip, error.message)
         }
     }
 }
@@ -702,9 +766,11 @@ fn deliver_once(
         .map(|(_, domain)| domain)
         .ok_or_else(|| DeliverFailure::new("", "", "recipient has no domain"))?;
     let hosts = resolve_mx(domain).map_err(|error| DeliverFailure::new(domain, "", error))?;
-    let require_tls = policy.check(domain, &hosts, tls).map_err(|error| {
+    let mta_sts = policy.policy_mode(domain, &hosts, tls).map_err(|error| {
         DeliverFailure::new(domain, "", format!("MTA-STS policy error: {error}"))
-    })? || job.require_tls;
+            .with_policy_type("sts")
+    })?;
+    let require_tls = mta_sts == MtaStsMode::Enforce || job.require_tls;
     if job.require_tls && !tls {
         return Err(DeliverFailure::new(
             domain,
@@ -712,14 +778,32 @@ fn deliver_once(
             "REQUIRETLS is set, but outbound TLS is disabled",
         ));
     }
-    let mut last = DeliverFailure::new(domain, "", "no MX hosts");
+    let mut last: Option<DeliverFailure> = None;
+    let mut retryable: Option<DeliverFailure> = None;
     for host in hosts {
-        match deliver_host(hostname, tls, dane, require_tls, reports, &host, job, raw) {
+        match deliver_host(
+            hostname,
+            tls,
+            dane,
+            require_tls,
+            mta_sts,
+            reports,
+            &host,
+            job,
+            raw,
+        ) {
             Ok(()) => return Ok(host),
-            Err(error) => last = error,
+            Err(error) => {
+                if !error.permanent {
+                    retryable = Some(error.clone());
+                }
+                last = Some(error);
+            }
         }
     }
-    Err(last)
+    Err(retryable
+        .or(last)
+        .unwrap_or_else(|| DeliverFailure::new(domain, "", "no MX hosts")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -728,6 +812,7 @@ fn deliver_host(
     tls: bool,
     dane: bool,
     require_tls: bool,
+    mta_sts: MtaStsMode,
     reports: Option<&Arc<Reports>>,
     host: &str,
     job: &OutboundJob,
@@ -765,39 +850,57 @@ fn deliver_host(
         .read_reply()
         .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
     if greeting.code != 220 {
-        return Err(DeliverFailure::new(
+        return Err(DeliverFailure::reply(
             host,
             &local_ip,
+            greeting.code,
             format!("unexpected greeting: {greeting}"),
         ));
     }
-    let ehlo = client
-        .ehlo(hostname)
-        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
+    let ehlo = send_ehlo(&mut client, hostname)
+        .map_err(|error| DeliverFailure::from_send(host, &local_ip, error))?;
     let offers_starttls = ehlo
         .lines
         .iter()
         .any(|line| line.eq_ignore_ascii_case("STARTTLS"));
     let records = if dane {
-        crate::tls_policy::lookup_dane(host).map_err(|error| {
-            DeliverFailure::new(host, &local_ip, format!("DANE lookup failed: {error}"))
-        })?
+        match crate::tls_policy::lookup_dane(host) {
+            Ok(DaneLookup::Records(records)) => records,
+            Ok(DaneLookup::NoRecords) => Vec::new(),
+            Ok(DaneLookup::NxDomain) => {
+                return Err(DeliverFailure::new(
+                    host,
+                    &local_ip,
+                    format!("DANE lookup failed: host {host} does not exist"),
+                )
+                .with_policy_type("dane"));
+            }
+            Err(error) => {
+                return Err(DeliverFailure::new(
+                    host,
+                    &local_ip,
+                    format!("DANE lookup failed: {error}"),
+                )
+                .with_policy_type("dane"));
+            }
+        }
     } else {
         Vec::new()
     };
+    let policy_type = policy_type_for(!records.is_empty(), mta_sts);
     if (require_tls || !records.is_empty()) && !offers_starttls {
         return Err(DeliverFailure::new(
             host,
             &local_ip,
             format!("TLS is required for {host}, but STARTTLS is not offered"),
-        ));
+        )
+        .with_policy_type(policy_type));
     }
     if !records.is_empty() && !tls {
-        return Err(DeliverFailure::new(
-            host,
-            &local_ip,
-            format!("DANE for {host} requires TLS"),
-        ));
+        return Err(
+            DeliverFailure::new(host, &local_ip, format!("DANE for {host} requires TLS"))
+                .with_policy_type(policy_type),
+        );
     }
     if tls && offers_starttls {
         let reply = client
@@ -805,32 +908,28 @@ fn deliver_host(
             .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
         if reply.code == 220 {
             let stream = client.into_inner();
-            let tls_stream = tls_stream(stream, host, &records)
-                .map_err(|error| DeliverFailure::new(host, &local_ip, error))?;
+            let tls_stream = tls_stream(stream, host, &records).map_err(|error| {
+                DeliverFailure::new(host, &local_ip, error).with_policy_type(policy_type)
+            })?;
             if let Some(reports) = reports {
-                record_tls_success(
-                    reports,
-                    job,
-                    host,
-                    require_tls,
-                    !records.is_empty(),
-                    &local_ip,
-                );
+                record_tls_success(reports, job, host, policy_type, &local_ip);
             }
             let client = SmtpClient::new(tls_stream);
             return send_with_client(client, hostname, job, raw)
-                .map_err(|error| DeliverFailure::new(host, &local_ip, error));
+                .map_err(|error| DeliverFailure::from_send(host, &local_ip, error));
         }
         if require_tls || !records.is_empty() {
-            return Err(DeliverFailure::new(
+            return Err(DeliverFailure::reply(
                 host,
                 &local_ip,
+                reply.code,
                 format!("STARTTLS failed for {host}: {reply}"),
-            ));
+            )
+            .with_policy_type(policy_type));
         }
     }
     send_with_client(client, hostname, job, raw)
-        .map_err(|error| DeliverFailure::new(host, &local_ip, error))
+        .map_err(|error| DeliverFailure::from_send(host, &local_ip, error))
 }
 
 fn headers_need_smtputf8(raw: &[u8]) -> bool {
@@ -959,13 +1058,51 @@ fn encode_words(value: &str) -> String {
     words.join(" ")
 }
 
+struct SendError {
+    message: String,
+    permanent: bool,
+}
+
+impl SendError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            permanent: false,
+        }
+    }
+
+    fn reply(message: impl Into<String>, code: u16) -> Self {
+        Self {
+            message: message.into(),
+            permanent: is_permanent_reply(code),
+        }
+    }
+}
+
+fn send_ehlo<S: std::io::Read + std::io::Write>(
+    client: &mut SmtpClient<S>,
+    hostname: &str,
+) -> Result<tide_smtp::Reply, SendError> {
+    let reply = client
+        .command(&format!("EHLO {hostname}"))
+        .map_err(|error| SendError::new(error.to_string()))?;
+    if reply.code == 250 {
+        Ok(reply)
+    } else {
+        Err(SendError::reply(
+            format!("EHLO rejected: {reply}"),
+            reply.code,
+        ))
+    }
+}
+
 fn send_with_client<S: std::io::Read + std::io::Write>(
     mut client: SmtpClient<S>,
     hostname: &str,
     job: &OutboundJob,
     raw: &[u8],
-) -> Result<(), String> {
-    let ehlo = client.ehlo(hostname).map_err(|error| error.to_string())?;
+) -> Result<(), SendError> {
+    let ehlo = send_ehlo(&mut client, hostname)?;
     let chunking = ehlo
         .lines
         .iter()
@@ -985,17 +1122,17 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
     let envelope_utf8 = !job.from.is_ascii() || !job.to.is_ascii();
     let headers_utf8 = headers_need_smtputf8(raw);
     if envelope_utf8 && !smtputf8 {
-        return Err("recipient does not support SMTPUTF8".into());
+        return Err(SendError::new("recipient does not support SMTPUTF8"));
     }
     let mut message = raw.to_vec();
     if headers_utf8 && !smtputf8 {
         message = downgrade_headers(raw)
-            .ok_or_else(|| "message headers cannot be downgraded for SMTPUTF8".to_string())?;
+            .ok_or_else(|| SendError::new("message headers cannot be downgraded for SMTPUTF8"))?;
     }
     let needs_smtputf8 = envelope_utf8 || (headers_utf8 && smtputf8);
     let binary = message.contains(&0);
     if binary && !binarymime {
-        return Err("recipient does not support BINARYMIME".into());
+        return Err(SendError::new("recipient does not support BINARYMIME"));
     }
     let mut mail = format!("MAIL FROM:<{}>", job.from);
     if needs_smtputf8 {
@@ -1025,9 +1162,14 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
     } else if eightbit && message.iter().any(|byte| *byte >= 0x80) {
         mail.push_str(" BODY=8BITMIME");
     }
-    let reply = client.command(&mail).map_err(|error| error.to_string())?;
+    let reply = client
+        .command(&mail)
+        .map_err(|error| SendError::new(error.to_string()))?;
     if reply.code != 250 {
-        return Err(format!("MAIL rejected: {reply}"));
+        return Err(SendError::reply(
+            format!("MAIL rejected: {reply}"),
+            reply.code,
+        ));
     }
     let mut rcpt = format!("RCPT TO:<{}>", job.to);
     if let Some(notify) = &job.notify {
@@ -1036,28 +1178,46 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
     if let Some(orcpt) = &job.orcpt {
         rcpt.push_str(&format!(" ORCPT={orcpt}"));
     }
-    let reply = client.command(&rcpt).map_err(|error| error.to_string())?;
+    let reply = client
+        .command(&rcpt)
+        .map_err(|error| SendError::new(error.to_string()))?;
     if !(250..260).contains(&reply.code) {
-        return Err(format!("RCPT rejected: {reply}"));
+        return Err(SendError::reply(
+            format!("RCPT rejected: {reply}"),
+            reply.code,
+        ));
     }
     if chunking {
         let reply = client
             .send_bdat_chunk(message.len(), true, &message)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SendError::new(error.to_string()))?;
         if reply.code != 250 {
-            return Err(format!("BDAT rejected: {reply}"));
+            return Err(SendError::reply(
+                format!("BDAT rejected: {reply}"),
+                reply.code,
+            ));
         }
     } else {
-        let reply = client.command("DATA").map_err(|error| error.to_string())?;
+        let reply = client
+            .command("DATA")
+            .map_err(|error| SendError::new(error.to_string()))?;
         if reply.code != 354 {
-            return Err(format!("DATA rejected: {reply}"));
+            return Err(SendError::reply(
+                format!("DATA rejected: {reply}"),
+                reply.code,
+            ));
         }
         client
             .write_data(&message)
-            .map_err(|error| error.to_string())?;
-        let reply = client.read_reply().map_err(|error| error.to_string())?;
+            .map_err(|error| SendError::new(error.to_string()))?;
+        let reply = client
+            .read_reply()
+            .map_err(|error| SendError::new(error.to_string()))?;
         if reply.code != 250 {
-            return Err(format!("message rejected: {reply}"));
+            return Err(SendError::reply(
+                format!("message rejected: {reply}"),
+                reply.code,
+            ));
         }
     }
     let _ = client.quit();
@@ -1066,20 +1226,38 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
 
 fn resolve_mx(domain: &str) -> Result<Vec<String>, String> {
     let resolver = crate::runtime::resolver();
-    let mut records = match crate::runtime::shared().block_on(resolver.mx_lookup(domain)) {
-        Ok(lookup) => lookup
-            .answers()
-            .iter()
-            .filter_map(|record| match &record.data {
-                hickory_resolver::proto::rr::RData::MX(mx) => Some((
-                    mx.preference,
-                    mx.exchange.to_string().trim_end_matches('.').to_string(),
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        Err(_) => Vec::new(),
+    let lookup = match crate::runtime::shared().block_on(resolver.mx_lookup(domain)) {
+        Ok(lookup) => lookup,
+        Err(error) if error.is_nx_domain() => {
+            return Err(format!("MX lookup failed for {domain}: NXDOMAIN"));
+        }
+        Err(error) if error.is_no_records_found() => {
+            return select_mx_hosts(domain, Vec::new());
+        }
+        Err(error) => {
+            return Err(format!("MX lookup failed for {domain}: {error}"));
+        }
     };
+    let records = lookup
+        .answers()
+        .iter()
+        .filter_map(|record| match &record.data {
+            hickory_resolver::proto::rr::RData::MX(mx) => Some((
+                mx.preference,
+                mx.exchange.to_string().trim_end_matches('.').to_string(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    select_mx_hosts(domain, records)
+}
+
+fn select_mx_hosts(domain: &str, mut records: Vec<(u16, String)>) -> Result<Vec<String>, String> {
+    if records.iter().any(|(_, host)| host.is_empty()) {
+        return Err(format!(
+            "domain {domain} publishes a null MX and accepts no mail"
+        ));
+    }
     records.sort_by_key(|(preference, _)| *preference);
     let mut hosts = records
         .into_iter()
@@ -1140,6 +1318,118 @@ mod tests {
         assert_eq!(retry_delay_secs(8), 7680);
         assert_eq!(retry_delay_secs(9), 4 * 3600);
         assert_eq!(retry_delay_secs(100), 4 * 3600);
+    }
+
+    #[test]
+    fn classifies_replies_as_permanent_or_retryable() {
+        assert!(!is_permanent_reply(421));
+        assert!(!is_permanent_reply(450));
+        assert!(is_permanent_reply(530));
+        assert!(is_permanent_reply(550));
+        assert!(is_permanent_reply(554));
+        assert!(!SendError::reply("temporary", 451).permanent);
+        assert!(SendError::reply("permanent", 551).permanent);
+    }
+
+    #[test]
+    fn persists_retry_state_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job();
+        job.attempts = 4;
+        job.remote_mta = Some("mx.example.com".into());
+        job.last_attempt_at = Some(2000);
+        job.final_log_id = Some("job".into());
+        job.will_retry_until = Some(9000);
+        let stored = write_job(dir.path(), job).unwrap();
+        let bytes = std::fs::read(dir.path().join(format!("{}.bin", stored.id))).unwrap();
+        let loaded: OutboundJob = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(loaded.attempts, 4);
+        assert_eq!(loaded.remote_mta.as_deref(), Some("mx.example.com"));
+        assert_eq!(loaded.last_attempt_at, Some(2000));
+        assert_eq!(loaded.final_log_id.as_deref(), Some("job"));
+        assert_eq!(loaded.will_retry_until, Some(9000));
+    }
+
+    #[test]
+    fn restores_retry_delay_after_restart() {
+        let mut job = job();
+        assert_eq!(next_attempt_at(&job), None);
+        job.attempts = 3;
+        job.last_attempt_at = Some(1000);
+        assert_eq!(next_attempt_at(&job), Some(1240));
+    }
+
+    #[test]
+    fn rejects_null_mx_and_falls_back_without_mx() {
+        assert!(select_mx_hosts("example.com", vec![(0, String::new())]).is_err());
+        assert_eq!(
+            select_mx_hosts("example.com", Vec::new()).unwrap(),
+            vec!["example.com".to_string()]
+        );
+        assert_eq!(
+            select_mx_hosts(
+                "example.com",
+                vec![
+                    (20, "b.example.com".to_string()),
+                    (10, "a.example.com".to_string())
+                ]
+            )
+            .unwrap(),
+            vec!["a.example.com".to_string(), "b.example.com".to_string()]
+        );
+    }
+
+    #[test]
+    fn maps_tls_rpt_policy_types() {
+        assert_eq!(policy_type_for(true, MtaStsMode::Enforce), "dane");
+        assert_eq!(policy_type_for(false, MtaStsMode::Enforce), "sts");
+        assert_eq!(policy_type_for(false, MtaStsMode::Testing), "sts-testing");
+        assert_eq!(policy_type_for(false, MtaStsMode::None), "smtp-tls");
+    }
+
+    #[test]
+    fn removes_dsn_jobs_on_permanent_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = unbounded();
+        let mut job = job();
+        job.dsn = true;
+        let stored = write_job(dir.path(), job).unwrap();
+        let path = dir.path().join(format!("{}.bin", stored.id));
+        assert!(path.exists());
+        fail_permanently(
+            "mail.local",
+            true,
+            dir.path(),
+            &tx,
+            &stored,
+            "failed",
+            "5.0.0",
+        );
+        assert!(!path.exists());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn removes_jobs_when_dsn_is_suppressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = unbounded();
+        let mut job = job();
+        job.notify = Some("NEVER".into());
+        let stored = write_job(dir.path(), job).unwrap();
+        let path = dir.path().join(format!("{}.bin", stored.id));
+        fail_permanently(
+            "mail.local",
+            true,
+            dir.path(),
+            &tx,
+            &stored,
+            "failed",
+            "5.0.0",
+        );
+        assert!(!path.exists());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

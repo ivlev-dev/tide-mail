@@ -175,24 +175,44 @@ pub fn sign_outbound(
     raw: &[u8],
     authenticator: Option<&Arc<MessageAuthenticator>>,
 ) -> Result<Vec<u8>, String> {
+    let required = settings.is_enabled()
+        && from
+            .rsplit_once('@')
+            .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&settings.domain));
     let mut signed = if settings.is_enabled() {
-        sign_dkim(settings, raw).unwrap_or_else(|error| {
-            eprintln!("dkim signing {from}: {error}");
-            raw.to_vec()
-        })
+        match sign_dkim(settings, raw) {
+            Ok(value) => value,
+            Err(error) => {
+                if required {
+                    return Err(format!("DKIM signing failed: {error}"));
+                }
+                eprintln!("dkim signing {from}: {error}");
+                raw.to_vec()
+            }
+        }
     } else {
         raw.to_vec()
     };
     if settings.arc {
         match sign_arc(settings, hostname, &signed, authenticator) {
             Ok(value) => signed = value,
-            Err(error) => eprintln!("arc sealing {from}: {error}"),
+            Err(error) => {
+                if required {
+                    return Err(format!("ARC sealing failed: {error}"));
+                }
+                eprintln!("arc sealing {from}: {error}");
+            }
         }
     }
     if settings.dkim2 {
         match sign_dkim2(settings, from, recipients, &signed, authenticator) {
             Ok(value) => signed = value,
-            Err(error) => eprintln!("dkim2 signing {from}: {error}"),
+            Err(error) => {
+                if required {
+                    return Err(format!("DKIM2 signing failed: {error}"));
+                }
+                eprintln!("dkim2 signing {from}: {error}");
+            }
         }
     }
     Ok(signed)
@@ -591,6 +611,57 @@ mod tests {
         assert!(
             sign_dkim2(
                 &signing_settings(),
+                "alice@mail.local",
+                &["bob@example.com".to_string()],
+                raw,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn refuses_unsigned_delivery_for_configured_domain() {
+        let settings = DkimSettings {
+            domain: "mail.local".into(),
+            selector: "default".into(),
+            private_key_path: Some(std::path::PathBuf::from("/nonexistent/tide-dkim.key")),
+            arc: false,
+            arc_selector: String::new(),
+            dkim2: false,
+            dkim2_selector: String::new(),
+        };
+        let raw = b"From: alice@mail.local\r\nTo: bob@example.com\r\nSubject: x\r\n\r\nHello\r\n";
+        assert!(
+            sign_outbound(
+                &settings,
+                "mail.local",
+                "alice@mail.local",
+                &["bob@example.com".to_string()],
+                raw,
+                None
+            )
+            .is_err()
+        );
+        let unsigned = sign_outbound(
+            &settings,
+            "mail.local",
+            "alice@other.com",
+            &["bob@example.com".to_string()],
+            raw,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unsigned, raw.to_vec());
+    }
+
+    #[test]
+    fn refuses_arc_failure_for_configured_domain() {
+        let raw = b"ARC-Seal: i=1; a=rsa-sha256; d=mail.local; s=arc; cv=none; b=x\r\nFrom: alice@mail.local\r\n\r\nHello\r\n";
+        assert!(
+            sign_outbound(
+                &signing_settings(),
+                "mail.local",
                 "alice@mail.local",
                 &["bob@example.com".to_string()],
                 raw,
