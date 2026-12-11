@@ -463,10 +463,10 @@ impl Config {
                 "admin_token_env must not be empty when set".into(),
             ));
         }
-        let mut addresses = Vec::new();
+        let mut addresses: Vec<&str> = Vec::new();
         if !self.server.http_addr.is_empty() {
             validate_address(&self.server.http_addr, "http_addr")?;
-            addresses.push(&self.server.http_addr);
+            addresses.push(self.server.http_addr.as_str());
         }
         for (name, address) in [
             ("smtp_addr", self.server.smtp_addr.as_deref()),

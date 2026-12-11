@@ -1320,10 +1320,6 @@ impl ShardedIndex {
         (hits, total)
     }
 
-    fn search_uncached(&self, query: &SearchQuery) -> Vec<SearchHit> {
-        self.search_uncached_page(query).0
-    }
-
     fn search_uncached_page(&self, query: &SearchQuery) -> (Vec<SearchHit>, usize) {
         let limit = query.limit.clamp(1, MAX_LIMIT);
         let per_shard = self
