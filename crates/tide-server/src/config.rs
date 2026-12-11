@@ -744,6 +744,12 @@ password = "secret"
     }
 
     #[test]
+    fn deploy_config_is_valid() {
+        let text = include_str!("../../../deploy/tide.toml");
+        assert!(config(text).is_ok());
+    }
+
+    #[test]
     fn rejects_unknown_fields() {
         let text = minimal().replace("workers = 2", "workers = 2\nunknown = true");
         assert!(config(&text).is_err());

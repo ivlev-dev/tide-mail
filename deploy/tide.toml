@@ -15,8 +15,15 @@ token_ttl_hours = 168
 outbound_enabled = false
 outbound_tls = true
 snapshot_interval_secs = 300
+# report_dir = "/data/reports"
+dmarc_reports = true
+tls_rpt = true
 # admin_token = "change-me"
 # backup_dir = "/data/backups"
+
+[outbound]
+# auth_user = "relay-user"
+# auth_password = "change-me"
 
 [tls]
 self_signed = true
