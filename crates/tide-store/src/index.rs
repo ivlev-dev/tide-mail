@@ -762,8 +762,15 @@ impl SearchIndex {
                 .map(|(index, slot)| (index as u32, slot.doc.date))
                 .collect::<Vec<_>>();
             let total = matching.len();
-            matching.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
             let limit = query.limit.clamp(1, MAX_LIMIT);
+            let keep = query.offset.saturating_add(limit).min(matching.len());
+            if matching.len() > keep && keep > 0 {
+                matching.select_nth_unstable_by(keep, |left, right| {
+                    right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+                });
+                matching.truncate(keep);
+            }
+            matching.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
             let hits = matching
                 .into_iter()
                 .skip(query.offset)
