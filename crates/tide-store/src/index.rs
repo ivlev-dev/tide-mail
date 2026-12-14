@@ -1026,14 +1026,22 @@ pub fn snippet_terms(query: &SearchQuery) -> Vec<String> {
 }
 
 pub fn snippet_for_body(body: &str, terms: &[String]) -> String {
-    let lower = body.to_lowercase();
-    let Some(needle) = terms.iter().find(|term| lower.contains(term.as_str())) else {
+    let byte_pos = if body.is_ascii() {
+        terms
+            .iter()
+            .find_map(|term| find_ascii_case_insensitive(body.as_bytes(), term.as_bytes()))
+    } else {
+        let lower = body.to_lowercase();
+        terms.iter().find_map(|term| lower.find(term.as_str()))
+    };
+    let Some(byte_pos) = byte_pos else {
         return truncate_chars(body, 180);
     };
-    let Some(byte_pos) = lower.find(needle.as_str()) else {
-        return truncate_chars(body, 180);
+    let chars_before = if body.is_ascii() {
+        byte_pos
+    } else {
+        body[..byte_pos].chars().count()
     };
-    let chars_before = body[..byte_pos].chars().count();
     let start_chars = chars_before.saturating_sub(60);
     let start = char_to_byte(body, start_chars);
     let end = char_to_byte(body, start_chars + 180);
@@ -1045,6 +1053,15 @@ pub fn snippet_for_body(body: &str, terms: &[String]) -> String {
         snippet.push('…');
     }
     snippet
+}
+
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn truncate_chars(value: &str, max: usize) -> String {

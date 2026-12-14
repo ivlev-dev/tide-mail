@@ -2686,6 +2686,8 @@ mod tests {
         let hits = db.search(&SearchQuery::new().account("alice").text("invoice"));
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("invoice"));
+        let hits = db.search(&SearchQuery::new().account("alice").text("INVOICE"));
+        assert!(hits[0].snippet.contains("invoice"));
         let meta = db.get_message_meta("1").unwrap();
         assert!(meta.snippet.contains("payment"));
     }
