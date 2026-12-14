@@ -224,6 +224,10 @@ impl OutboundQueue {
         self.tx.send(job).is_ok()
     }
 
+    pub fn queued(&self) -> usize {
+        self.tx.len()
+    }
+
     pub fn job(from: impl Into<String>, to: impl Into<String>, raw: Vec<u8>) -> OutboundJob {
         OutboundJob {
             id: String::new(),

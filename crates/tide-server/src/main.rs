@@ -5,6 +5,7 @@ mod convert;
 mod dsn;
 mod email_auth;
 mod http;
+mod metrics;
 mod mime_build;
 mod net;
 mod outbound;
@@ -278,6 +279,7 @@ fn main() {
         None
     };
     let security = security::SecurityState::new(&config.server);
+    let metrics = Arc::new(metrics::Metrics::new());
     let app = App::new(
         config.clone(),
         db,
@@ -290,6 +292,7 @@ fn main() {
         scan_queue,
         reports,
         security,
+        metrics,
     );
 
     println!(

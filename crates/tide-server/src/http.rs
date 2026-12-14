@@ -129,9 +129,13 @@ async fn handle_connection(
             }
             continue;
         }
-        if let Err(error) = route(&app, &mut conn, &request, peer).await {
+        let started = Instant::now();
+        let result = route(&app, &mut conn, &request, peer).await;
+        let status = result.as_ref().err().map_or(200, |error| error.status);
+        if let Err(error) = result {
             send_error(&mut conn, error.status, error.code, &error.message).await?;
         }
+        app.metrics.record_http(status, started.elapsed());
         if !conn.keep_alive() {
             return Ok(());
         }
@@ -349,6 +353,28 @@ async fn route(
     request: &HttpRequest,
     peer: std::net::SocketAddr,
 ) -> Result<(), ApiError> {
+    if request.method == "GET" && request.path == "/metrics" {
+        if !app.config.server.metrics_enabled {
+            return Err(ApiError::not_found("metrics are disabled"));
+        }
+        let outbound = app.outbound.as_ref().map_or(0, |queue| queue.queued());
+        let scan = app.scan_queue.as_ref().map_or(0, |queue| queue.len());
+        let body = app.metrics.render(
+            app.db.index_size(),
+            app.registry.accounts().len(),
+            outbound,
+            scan,
+        );
+        return send_response(
+            conn,
+            200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()));
+    }
+
     if request.method == "GET" && matches!(request.path.as_str(), "/health" | "/ready") {
         let body = format!(
             "{{\"status\":\"ok\",\"messages\":{},\"accounts\":{}}}",

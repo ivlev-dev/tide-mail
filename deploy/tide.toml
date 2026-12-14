@@ -18,6 +18,7 @@ snapshot_interval_secs = 300
 # report_dir = "/data/reports"
 dmarc_reports = true
 tls_rpt = true
+metrics_enabled = true
 # admin_token = "change-me"
 # backup_dir = "/data/backups"
 # fencing_path = "/shared/tide/primary.lock"

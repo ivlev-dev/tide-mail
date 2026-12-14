@@ -217,7 +217,7 @@ E2E-тест (`crates/tide-server/tests/e2e.rs`) поднимает сервер
 - Векторный поиск: `POST /v1/messages/embedding` и `/v1/search/similar` (косинусная близость), эмбеддинги в `META embedding:<id>` и снапшоте; до 10k на шард — точный, выше — HNSW.
 - ACL на папки: READ=1/WRITE=2/MANAGE=4, общие папки в `/v1/mailboxes`, `/v1/shared/messages/list`.
 - Потоковая репликация lane-логов: `tide --replica`, snapshot + tail, автоматический promotion с fencing.
-- Rate limit, audit log и admin API.
+- Rate limit, audit log, admin API и Prometheus `/metrics`.
 
 ## Roadmap
 

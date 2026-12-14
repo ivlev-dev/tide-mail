@@ -388,6 +388,7 @@ async fn handle_connection(
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Ok(()),
             };
+        app.metrics.record_sync_frame();
         let handle = monoio::spawn_blocking(move || {
             let frames = session.handle(frame);
             (session, frames)

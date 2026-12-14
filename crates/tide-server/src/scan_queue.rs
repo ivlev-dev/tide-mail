@@ -71,6 +71,10 @@ impl ScanQueue {
         self.enqueue_with(message_id, account_id, from_quarantine, None)
     }
 
+    pub fn len(&self) -> usize {
+        self.tx.len()
+    }
+
     pub fn enqueue_from(
         &self,
         message_id: String,

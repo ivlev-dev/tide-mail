@@ -7,6 +7,7 @@ use tide_store::Db;
 
 use crate::auth::Registry;
 use crate::config::Config;
+use crate::metrics::Metrics;
 use crate::outbound::OutboundQueue;
 use crate::reporting::Reports;
 use crate::scan_queue::ScanQueue;
@@ -25,6 +26,7 @@ pub struct App {
     pub scan_queue: Option<Arc<ScanQueue>>,
     pub reports: Option<Arc<Reports>>,
     pub security: Arc<SecurityState>,
+    pub metrics: Arc<Metrics>,
 }
 
 impl App {
@@ -41,6 +43,7 @@ impl App {
         scan_queue: Option<Arc<ScanQueue>>,
         reports: Option<Arc<Reports>>,
         security: Arc<SecurityState>,
+        metrics: Arc<Metrics>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -54,6 +57,7 @@ impl App {
             scan_queue,
             reports,
             security,
+            metrics,
         })
     }
 }

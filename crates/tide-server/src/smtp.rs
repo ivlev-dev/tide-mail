@@ -249,6 +249,7 @@ async fn handle_connection(
                         )
                         .await;
                         for reply in replies {
+                            app.metrics.record_smtp(reply.code < 400);
                             conn.write_all(&reply.to_wire()).await?;
                         }
                     } else {
@@ -263,6 +264,7 @@ async fn handle_connection(
                             authenticated.as_deref(),
                         )
                         .await;
+                        app.metrics.record_smtp(reply.code < 400);
                         conn.write_all(&reply.to_wire()).await?;
                     }
                 }

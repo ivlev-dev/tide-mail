@@ -48,15 +48,20 @@ fn main() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(20_000);
-    let directory = tempfile::tempdir().unwrap();
+    let custom_path = std::env::var("TIDE_MEM_PATH").ok();
+    let directory = custom_path.is_none().then(|| tempfile::tempdir().unwrap());
+    let path = custom_path.map_or_else(
+        || directory.as_ref().unwrap().path().join("mem.tide"),
+        std::path::PathBuf::from,
+    );
     let db = Db::open(
-        directory.path().join("mem.tide"),
+        &path,
         StoreOptions::default()
             .with_data_lanes(8)
             .with_lane_capacity(256 * 1024 * 1024),
     )
     .unwrap();
-    println!("start rss={:?}", rss());
+    println!("db={} start rss={:?}", path.display(), rss());
     let started = Instant::now();
     for index in 0..count {
         futures::executor::block_on(db.append_message_fast(message(index))).unwrap();

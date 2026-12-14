@@ -487,6 +487,12 @@ fn smtp_http_and_sync_end_to_end() {
     );
     assert_eq!(status, 200);
     assert_eq!(SearchResponse::decode(&body).unwrap().hits.len(), 1);
+
+    let (status, body) = http_request(&server.http, "GET", "/metrics", None, b"");
+    assert_eq!(status, 200);
+    let metrics = String::from_utf8_lossy(&body);
+    assert!(metrics.contains("tide_http_requests_total"));
+    assert!(metrics.contains("tide_process_resident_memory_bytes"));
 }
 
 #[test]

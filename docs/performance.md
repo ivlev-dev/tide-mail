@@ -96,6 +96,27 @@ multi-account concurrent messages=16000 append=127ms (126085/s)
 
 Поиск/list после изменений (50k писем): `search` ~10.8 мс, `list100` ~9.6 мс. До изменений: `search` ~11.1 мс. Ingest/append не ухудшился.
 
+## Нагрузка HTTP (20k писем, release)
+
+`crates/tide-server/examples/http_load.rs`, 32 потока, keep-alive:
+
+| Сценарий | RPS | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| `POST /v1/messages/list` | ~14 800 | 1.8 мс | 4.2 мс | 4.5 мс |
+| `POST /v1/search` | ~7 700 | 3.4 мс | 8.5 мс | 10.7 мс |
+
+RSS сервера после прогона — ~90 МБ. Запуск:
+
+```bash
+TIDE_URL=http://127.0.0.1:8080 \
+TIDE_ACCOUNT=alice@example.com \
+TIDE_PASSWORD=secret \
+TIDE_MODE=list TIDE_REQUESTS=10000 TIDE_CONCURRENCY=32 \
+cargo run --release -p tide-server --example http_load
+```
+
+Метрики: `GET /metrics` (Prometheus text). Для чистого замера отключите rate limit или используйте несколько IP.
+
 ## Узкие места
 
 - `RWF_DSYNC` на каждый батч: максимизирует durability, но ограничивает throughput диском. Опция `Durability::None` есть для benchmark, но не для production.

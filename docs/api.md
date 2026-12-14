@@ -1,6 +1,6 @@
 # REST API
 
-HTTP/1.1, тела запросов и ответов — SilentProto (`application/silent`). JSON используется для `/health` и `/ready`.
+HTTP/1.1, тела запросов и ответов — SilentProto (`application/silent`). JSON используется для `/health`, `/ready` и `/metrics`.
 
 ## Аутентификация
 
@@ -34,6 +34,7 @@ Authorization: Bearer <token>
 |---|---|---|---|
 | GET | `/health` | — | JSON |
 | GET | `/ready` | — | JSON |
+| GET | `/metrics` | — | Prometheus text |
 | POST | `/v1/auth/login` | `AuthRequest` | `AuthResponse` |
 | POST | `/v1/auth/refresh` | `RefreshRequest` | `AuthResponse` |
 | POST | `/v1/auth/logout` | — | `AckResponse` |
@@ -69,6 +70,8 @@ Authorization: Bearer <token>
 | POST | `/v1/admin/replica/blob` | JSON `{id}` | `application/octet-stream` |
 
 `account_id` во всех запросах должен совпадать с аккаунтом токена. Исключение — ACL/shared-эндпоинты: `account_id` остаётся аккаунтом вызывающего, а `owner_account_id` задаёт владельца общей папки.
+
+`GET /metrics` не требует токена и отдаёт только счётчики/размеры; при публичном HTTP его нужно закрыть firewall или `metrics_enabled = false`.
 
 Админ-эндпоинты требуют заголовок `X-Admin-Token`, равный `server.admin_token`. Если токен не задан, админ-API отключён.
 

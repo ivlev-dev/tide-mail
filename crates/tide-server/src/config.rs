@@ -109,6 +109,8 @@ pub struct ServerSettings {
     pub audit_log_path: Option<PathBuf>,
     #[serde(default)]
     pub fencing_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub metrics_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -203,6 +205,7 @@ impl Default for ServerSettings {
             audit_log_enabled: true,
             audit_log_path: None,
             fencing_path: None,
+            metrics_enabled: true,
         }
     }
 }
