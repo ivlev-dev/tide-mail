@@ -104,6 +104,7 @@ multi-account concurrent messages=16000 append=127ms (126085/s)
 |---|---:|---:|---:|---:|
 | `POST /v1/messages/list` | ~14 800 | 1.8 мс | 4.2 мс | 4.5 мс |
 | `POST /v1/search` | ~7 700 | 3.4 мс | 8.5 мс | 10.7 мс |
+| SMTP-приём (10k, 16 conn) | ~29 000 msg/s | — | — | — |
 
 RSS сервера после прогона — ~90 МБ. Запуск:
 
@@ -116,6 +117,17 @@ cargo run --release -p tide-server --example http_load
 ```
 
 Метрики: `GET /metrics` (Prometheus text). Для чистого замера отключите rate limit или используйте несколько IP.
+
+SMTP:
+
+```bash
+TIDE_SMTP=127.0.0.1:2525 \
+TIDE_RECIPIENT=alice@example.com \
+TIDE_MESSAGES=10000 TIDE_CONCURRENCY=16 \
+cargo run --release -p tide-server --example smtp_load
+```
+
+Клиент `SmtpClient::connect` включает `TCP_NODELAY`; без этого Nagle/delayed-ACK давали ~50 msg/s на последовательных командах.
 
 ## Узкие места
 

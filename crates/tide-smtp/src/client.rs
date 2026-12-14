@@ -82,6 +82,7 @@ impl SmtpClient<TcpStream> {
                 Ok(stream) => {
                     stream.set_read_timeout(Some(timeout))?;
                     stream.set_write_timeout(Some(timeout))?;
+                    let _ = stream.set_nodelay(true);
                     let mut client = Self::new(stream);
                     client.timeout = timeout;
                     return Ok(client);
