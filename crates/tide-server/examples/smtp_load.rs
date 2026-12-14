@@ -32,7 +32,11 @@ fn main() {
                 let raw = format!(
                     "From: load@example.com\r\nTo: {recipient}\r\nSubject: Load {id}\r\nDate: Tue, 25 Nov 2025 12:00:00 +0000\r\nMessage-ID: <load-{id}@example.com>\r\n\r\nLoad body {id}\r\n"
                 );
-                match client.send_message("load@example.com", &[recipient.clone()], raw.as_bytes()) {
+                match client.send_message(
+                    "load@example.com",
+                    std::slice::from_ref(&recipient),
+                    raw.as_bytes(),
+                ) {
                     Ok(_) => sent += 1,
                     Err(_) => errors += 1,
                 }
