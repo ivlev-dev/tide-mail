@@ -93,6 +93,8 @@ multi-account concurrent messages=16000 append=127ms (126085/s)
 7. **Буферы keep-alive:** после крупного HTTP/SMTP/sync-запроса `BufferedConn` освобождает буфер до 64 КБ. Раньше соединение могло удерживать до 64 МБ capacity на каждое keep-alive-соединение.
 8. **Векторы нормализуются при записи**, поэтому cosine similarity — это dot product без повторного вычисления норм на каждый документ. До 10 000 эмбеддингов на account-шард используется точный перебор; выше — HNSW (`hnsw_rs`, 64 связи, ef=200), который строится лениво и не сериализуется в снапшот (перестраивается при первом векторном запросе после рестарта).
 9. **Fast ingest:** SMTP и HTTP `/v1/send` пишут через detached apply, а read-эндпоинты (`list`, `search`, `mailboxes`, shared list) и sync `pull` ждут `wait_applied`. Это даёт ~2x на вставке без потери видимости для чтения (`bench_stages`: 5k fast ~60 мс против ~122 мс с ожиданием apply); `get_message_meta` умеет гидрировать метаданные из payload до apply.
+10. **HTTP-заголовки без HashMap:** парсятся только `Content-Length`, `Transfer-Encoding`, `Connection`, `Authorization`, `Origin`, `X-Admin-Token`; остальные не аллоцируются.
+11. **Сниппеты:** для ASCII-тел поиск термина идёт case-insensitive по байтам без `to_lowercase()` всей body; list выбирает top-k через `select_nth_unstable`.
 
 Поиск/list после изменений (50k писем): `search` ~10.8 мс, `list100` ~9.6 мс. До изменений: `search` ~11.1 мс. Ingest/append не ухудшился.
 
