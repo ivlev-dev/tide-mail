@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,7 +69,9 @@ pub async fn serve_http(app: Arc<App>, listener: TcpListener, use_tls: bool) {
 struct HttpRequest {
     method: String,
     path: String,
-    headers: HashMap<String, String>,
+    authorization: Option<String>,
+    origin: Option<String>,
+    admin_token: Option<String>,
     body: Vec<u8>,
 }
 
@@ -104,11 +105,7 @@ async fn handle_connection(
                 return Ok(());
             }
         };
-        conn.set_cors_origin(
-            app.security
-                .cors
-                .origin_for(request.headers.get("origin").map(String::as_str)),
-        );
+        conn.set_cors_origin(app.security.cors.origin_for(request.origin.as_deref()));
         if request.method == "OPTIONS" {
             send_response(&mut conn, 204, "text/plain", &[]).await?;
             if !conn.keep_alive() {
@@ -163,33 +160,42 @@ async fn read_request(conn: &mut BufferedConn) -> std::io::Result<Option<HttpReq
     let method = request.method.unwrap_or("GET").to_string();
     let path = request.path.unwrap_or("/").to_string();
     let version = request.version.unwrap_or(1);
-    let mut header_map = HashMap::new();
+    let mut authorization = None;
+    let mut origin = None;
+    let mut admin_token = None;
+    let mut content_length = 0usize;
+    let mut chunked = false;
+    let mut connection = String::new();
     for header in request.headers {
-        let value = String::from_utf8_lossy(header.value).to_string();
-        header_map.insert(header.name.to_ascii_lowercase(), value);
+        if header.name.eq_ignore_ascii_case("content-length") {
+            content_length = std::str::from_utf8(header.value)
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+        } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = std::str::from_utf8(header.value)
+                .map(|value| {
+                    value
+                        .split(',')
+                        .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+                })
+                .unwrap_or(false);
+        } else if header.name.eq_ignore_ascii_case("connection") {
+            connection = String::from_utf8_lossy(header.value).to_ascii_lowercase();
+        } else if header.name.eq_ignore_ascii_case("authorization") {
+            authorization = Some(String::from_utf8_lossy(header.value).to_string());
+        } else if header.name.eq_ignore_ascii_case("origin") {
+            origin = Some(String::from_utf8_lossy(header.value).to_string());
+        } else if header.name.eq_ignore_ascii_case("x-admin-token") {
+            admin_token = Some(String::from_utf8_lossy(header.value).to_string());
+        }
     }
-    let content_length = header_map
-        .get("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let chunked = header_map
-        .get("transfer-encoding")
-        .map(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-        })
-        .unwrap_or(false);
     if !chunked && content_length > MAX_BODY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "request body too large",
         ));
     }
-    let connection = header_map
-        .get("connection")
-        .map(|value| value.to_ascii_lowercase())
-        .unwrap_or_default();
     let keep_alive = if version >= 1 {
         connection != "close"
     } else {
@@ -212,7 +218,9 @@ async fn read_request(conn: &mut BufferedConn) -> std::io::Result<Option<HttpReq
     Ok(Some(HttpRequest {
         method,
         path: path.split('?').next().unwrap_or("/").to_string(),
-        headers: header_map,
+        authorization,
+        origin,
+        admin_token,
         body,
     }))
 }
@@ -468,11 +476,7 @@ async fn route(
         let Some(expected) = app.config.server.admin_token.as_deref() else {
             return Err(ApiError::forbidden("admin API is disabled"));
         };
-        let provided = request
-            .headers
-            .get("x-admin-token")
-            .map(String::as_str)
-            .unwrap_or("");
+        let provided = request.admin_token.as_deref().unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             if let Some(audit) = &app.security.audit {
                 audit.record(
@@ -1451,8 +1455,8 @@ fn ensure_sender(account: &Account, from: &str) -> Result<(), ApiError> {
 
 fn bearer_token(request: &HttpRequest) -> Option<String> {
     request
-        .headers
-        .get("authorization")
+        .authorization
+        .as_deref()
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_string)
 }
