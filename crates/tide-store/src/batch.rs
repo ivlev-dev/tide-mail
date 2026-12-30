@@ -18,7 +18,9 @@ pub const RECORD_FLAG_ZSTD: u32 = 1 << 0;
 pub const RECORD_FLAG_NO_COMPRESS: u32 = 1 << 1;
 
 const ZSTD_THRESHOLD: usize = 4096;
-const ZSTD_MAX_DECOMPRESSED: usize = 256 * 1024 * 1024;
+const MAX_RECORD_KEY_SIZE: usize = 1024 * 1024;
+const MAX_RECORD_PAYLOAD_SIZE: usize = 256 * 1024 * 1024;
+const MAX_LANES: u16 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -105,6 +107,9 @@ struct BatchHeaderFields {
 }
 
 pub fn encode_batch(lane_id: u16, seq: u64, batch: &NewBatch) -> Result<Vec<u8>, StoreError> {
+    if lane_id >= MAX_LANES {
+        return Err(StoreError::invalid_batch("invalid lane id"));
+    }
     if batch.records.is_empty() {
         return Err(StoreError::invalid_batch("empty batch"));
     }
@@ -114,11 +119,28 @@ pub fn encode_batch(lane_id: u16, seq: u64, batch: &NewBatch) -> Result<Vec<u8>,
             batch.records.len()
         )));
     }
+    for record in &batch.records {
+        if record.key.len() > MAX_RECORD_KEY_SIZE {
+            return Err(StoreError::invalid_batch(format!(
+                "record key too long: {} bytes",
+                record.key.len()
+            )));
+        }
+        if record.payload.len() > MAX_RECORD_PAYLOAD_SIZE {
+            return Err(StoreError::invalid_batch(format!(
+                "record payload too long: {} bytes",
+                record.payload.len()
+            )));
+        }
+    }
 
     let mut out = Vec::with_capacity(BATCH_HEADER_SIZE + BATCH_FOOTER_SIZE);
     out.resize(BATCH_HEADER_SIZE, 0);
     for record in &batch.records {
         encode_record(record, &mut out)?;
+        if out.len() as u64 + BATCH_FOOTER_SIZE as u64 > MAX_BATCH_SIZE {
+            return Err(StoreError::invalid_batch("batch is too large"));
+        }
     }
 
     let unaligned = out.len() as u64 + BATCH_FOOTER_SIZE as u64;
@@ -228,7 +250,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<DecodedBatch, StoreError> {
     if actual_batch_crc != footer_batch_crc {
         return Err(StoreError::invalid_batch("batch crc mismatch"));
     }
-    if header.lane_id >= 4096 {
+    if header.lane_id >= MAX_LANES {
         return Err(StoreError::invalid_batch("invalid lane id"));
     }
     if header.record_count > MAX_RECORDS_PER_BATCH {
@@ -303,7 +325,19 @@ pub fn decode_record_at(bytes: &[u8], record_index: usize) -> Result<Record, Sto
 }
 
 fn encode_record(record: &Record, out: &mut Vec<u8>) -> Result<(), StoreError> {
-    let mut flags = record.flags;
+    if record.key.len() > MAX_RECORD_KEY_SIZE {
+        return Err(StoreError::invalid_batch(format!(
+            "record key too long: {} bytes",
+            record.key.len()
+        )));
+    }
+    if record.payload.len() > MAX_RECORD_PAYLOAD_SIZE {
+        return Err(StoreError::invalid_batch(format!(
+            "record payload too long: {} bytes",
+            record.payload.len()
+        )));
+    }
+    let mut flags = record.flags & !RECORD_FLAG_ZSTD;
     let compressed =
         if record.flags & RECORD_FLAG_NO_COMPRESS == 0 && record.payload.len() >= ZSTD_THRESHOLD {
             let compressed = zstd::bulk::compress(&record.payload, 3)
@@ -377,7 +411,7 @@ fn decode_record(bytes: &[u8]) -> Result<(usize, Record), StoreError> {
     if key_len > 1024 * 1024 {
         return Err(StoreError::invalid_batch("record key too long"));
     }
-    if payload_len > ZSTD_MAX_DECOMPRESSED {
+    if payload_len > MAX_RECORD_PAYLOAD_SIZE {
         return Err(StoreError::invalid_batch("record payload too long"));
     }
     let expected = RECORD_HEADER_SIZE
@@ -399,7 +433,7 @@ fn decode_record(bytes: &[u8]) -> Result<(usize, Record), StoreError> {
     let key = String::from_utf8(key_bytes.to_vec())
         .map_err(|_| StoreError::invalid_batch("record key is not utf-8"))?;
     let payload = if flags & RECORD_FLAG_ZSTD != 0 {
-        zstd::bulk::decompress(payload_bytes, ZSTD_MAX_DECOMPRESSED)
+        zstd::bulk::decompress(payload_bytes, MAX_RECORD_PAYLOAD_SIZE)
             .map_err(|err| StoreError::invalid_batch(format!("zstd decompress: {err}")))?
     } else {
         payload_bytes.to_vec()
@@ -558,5 +592,52 @@ mod tests {
             peek_batch_len(&encoded[..BATCH_HEADER_SIZE]).unwrap(),
             encoded.len() as u64
         );
+    }
+
+    #[test]
+    fn rejects_invalid_lane_and_oversized_key() {
+        let batch = sample_batch();
+        assert!(encode_batch(4096, 1, &batch).is_err());
+        let huge_key = "k".repeat(MAX_RECORD_KEY_SIZE + 1);
+        let batch = NewBatch::single(Record::flags(huge_key, 1));
+        assert!(matches!(
+            encode_batch(2, 1, &batch),
+            Err(StoreError::InvalidBatch(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_too_many_records() {
+        let records = (0..=MAX_RECORDS_PER_BATCH)
+            .map(|index| Record::delete(format!("m{index}")))
+            .collect::<Vec<_>>();
+        let batch = NewBatch::new(records);
+        assert!(matches!(
+            encode_batch(2, 1, &batch),
+            Err(StoreError::InvalidBatch(_))
+        ));
+    }
+
+    #[test]
+    fn normalizes_stale_zstd_flag() {
+        let mut record = Record::message("small", vec![1, 2, 3]);
+        record.flags |= RECORD_FLAG_ZSTD;
+        let batch = NewBatch {
+            txn_id: 1,
+            records: vec![record],
+        };
+        let encoded = encode_batch(2, 1, &batch).unwrap();
+        let decoded = decode_batch(&encoded).unwrap();
+        assert_eq!(decoded.records[0].flags & RECORD_FLAG_ZSTD, 0);
+
+        let payload = vec![b'a'; 64 * 1024];
+        let batch = NewBatch {
+            txn_id: 1,
+            records: vec![Record::message("big", payload.clone())],
+        };
+        let encoded = encode_batch(2, 1, &batch).unwrap();
+        let decoded = decode_batch(&encoded).unwrap();
+        assert_ne!(decoded.records[0].flags & RECORD_FLAG_ZSTD, 0);
+        assert_eq!(decoded.records[0].payload, payload);
     }
 }

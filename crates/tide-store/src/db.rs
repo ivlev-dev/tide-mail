@@ -16,20 +16,23 @@ use tide_core::Message;
 use uuid::Uuid;
 
 use crate::batch::{
-    DecodedBatch, KIND_DELETE, KIND_FLAGS, KIND_MESSAGE, KIND_META, KIND_MOVE, NewBatch, Record,
-    decode_record_at,
+    DecodedBatch, KIND_DELETE, KIND_FLAGS, KIND_MESSAGE, KIND_META, KIND_MOVE, KIND_NOTE, NewBatch,
+    Record, decode_batch, decode_record_at, peek_batch_len,
 };
 use crate::blob::{BlobStore, S3Config};
 use crate::change::{ChangeEntry, ChangesPage, SyncCursor, kind as change_kind};
 use crate::error::StoreError;
 use crate::folder::{DEFAULT_FOLDERS, Folder, FolderRecord, validate_folder_name};
 use crate::format::{
-    DEFAULT_DATA_LANES, DEFAULT_LANE_CAPACITY, FIRST_DATA_LANE, FORMAT_VERSION, INDEX_LANE,
-    LANE_HEADER_SIZE, LaneHeader, MAX_LANE_CAPACITY, MIN_LANE_CAPACITY, SUPERBLOCK_A_OFFSET,
-    SUPERBLOCK_B_OFFSET, SUPERBLOCK_SIZE, Superblock, file_size, lane_base, lane_data_start,
+    BATCH_HEADER_SIZE, DEFAULT_DATA_LANES, DEFAULT_LANE_CAPACITY, FIRST_DATA_LANE, FORMAT_VERSION,
+    INDEX_LANE, LANE_HEADER_SIZE, LaneHeader, MAX_LANE_CAPACITY, MAX_RECORDS_PER_BATCH,
+    MIN_LANE_CAPACITY, SUPERBLOCK_A_OFFSET, SUPERBLOCK_B_OFFSET, SUPERBLOCK_SIZE, Superblock,
+    file_size, lane_base, lane_data_start,
 };
 use crate::index::{DocMeta, SearchHit, SearchQuery, ShardedIndex, ShardedIndexSnapshot};
-use crate::lane::{Durability, LaneWriter, Receipt, replay_lane, spawn_lane, write_all_at};
+use crate::lane::{
+    Durability, LaneWriter, Receipt, replay_lane, replay_lane_tolerant, spawn_lane, write_all_at,
+};
 
 const MAX_DATA_LANES: u16 = 128;
 
@@ -215,6 +218,14 @@ struct ApplyContext {
     folders: Arc<RwLock<HashMap<String, BTreeMap<String, Folder>>>>,
     blob_refs: Arc<RwLock<HashMap<String, String>>>,
     acls: Arc<RwLock<HashMap<String, u64>>>,
+    file: Arc<File>,
+    superblock: Superblock,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ApplyCursor {
+    seq: u64,
+    offset: u64,
 }
 
 struct ApplyJob {
@@ -229,7 +240,7 @@ struct ApplyJob {
 
 enum ApplyCommand {
     Job(ApplyJob),
-    Barrier(futures_channel::oneshot::Sender<()>),
+    Barrier(futures_channel::oneshot::Sender<Result<(), StoreError>>),
     Shutdown,
 }
 
@@ -245,58 +256,6 @@ impl ApplyHandle {
 }
 
 impl ApplyHandle {
-    async fn submit(
-        &self,
-        lane_id: u16,
-        seq: u64,
-        batch_offset: u64,
-        batch_len: u64,
-        batch: Arc<NewBatch>,
-        decoded_messages: Vec<Option<Message>>,
-    ) -> Result<(), StoreError> {
-        let (reply, receiver) = futures_channel::oneshot::channel();
-        self.sender(lane_id)
-            .send(ApplyCommand::Job(ApplyJob {
-                lane_id,
-                seq,
-                batch_offset,
-                batch_len,
-                batch,
-                decoded_messages,
-                reply,
-            }))
-            .map_err(|_| StoreError::Internal("apply worker stopped".into()))?;
-        receiver
-            .await
-            .map_err(|_| StoreError::Internal("apply worker stopped".into()))?
-    }
-
-    fn submit_detached(
-        &self,
-        lane_id: u16,
-        seq: u64,
-        batch_offset: u64,
-        batch_len: u64,
-        batch: Arc<NewBatch>,
-        decoded_messages: Vec<Option<Message>>,
-    ) -> Result<(), StoreError> {
-        let (reply, receiver) = futures_channel::oneshot::channel();
-        drop(receiver);
-        self.sender(lane_id)
-            .send(ApplyCommand::Job(ApplyJob {
-                lane_id,
-                seq,
-                batch_offset,
-                batch_len,
-                batch,
-                decoded_messages,
-                reply,
-            }))
-            .map_err(|_| StoreError::Internal("apply worker stopped".into()))
-    }
-}
-
-impl ApplyHandle {
     async fn barrier(&self) -> Result<(), StoreError> {
         let mut receivers = Vec::with_capacity(self.txs.len());
         for tx in &self.txs {
@@ -306,9 +265,10 @@ impl ApplyHandle {
             receivers.push(receiver);
         }
         for receiver in receivers {
-            receiver
+            let result = receiver
                 .await
                 .map_err(|_| StoreError::Internal("apply worker stopped".into()))?;
+            result?;
         }
         Ok(())
     }
@@ -458,8 +418,13 @@ impl Db {
 
         let index_base = lane_base(&superblock, INDEX_LANE)?;
         let index_start = lane_data_start(&superblock, INDEX_LANE)?;
-        let (_, _, index_batches) =
-            replay_lane(&mmap, index_base, superblock.lane_capacity, index_start, 1)?;
+        let (_, _, index_batches) = replay_lane_tolerant(
+            &mmap,
+            index_base,
+            superblock.lane_capacity,
+            index_start,
+            1,
+        );
         let snapshot = load_snapshot(&index_batches)?;
         let snapshot_positions: HashMap<u16, LanePosition> = snapshot
             .as_ref()
@@ -492,7 +457,7 @@ impl Db {
             ),
         };
         let mut lanes = Vec::with_capacity(superblock.lane_count as usize);
-        let mut lane_seqs = HashMap::new();
+        let mut cursors = HashMap::new();
 
         for lane_id in 0..superblock.lane_count {
             let base = lane_base(&superblock, lane_id)?;
@@ -523,8 +488,11 @@ impl Db {
                         .unwrap_or(1),
                 )
                 .max(1);
-            let (head, seq, batches) =
-                replay_lane(&mmap, base, superblock.lane_capacity, start, start_seq)?;
+            let (head, seq, batches) = if lane_id == INDEX_LANE {
+                replay_lane_tolerant(&mmap, base, superblock.lane_capacity, start, start_seq)
+            } else {
+                replay_lane(&mmap, base, superblock.lane_capacity, start, start_seq)?
+            };
             if lane_id >= FIRST_DATA_LANE {
                 let mut offset = start;
                 for batch in &batches {
@@ -558,10 +526,11 @@ impl Db {
                 seq,
                 checkpoint_seq,
                 checkpoint_head,
+                generation: header.generation.saturating_add(1),
             };
             write_all_at(file.as_raw_fd(), &recovered.encode(), base, true)?;
             if lane_id >= FIRST_DATA_LANE {
-                lane_seqs.insert(lane_id, seq);
+                cursors.insert(lane_id, ApplyCursor { seq, offset: head });
             }
             let writer = spawn_lane(
                 lane_id,
@@ -572,6 +541,7 @@ impl Db {
                 seq,
                 checkpoint_head,
                 checkpoint_seq,
+                recovered.generation,
                 options.durability,
             )?;
             lanes.push(writer);
@@ -592,8 +562,10 @@ impl Db {
                 folders: Arc::clone(&folders),
                 blob_refs: Arc::clone(&blob_refs),
                 acls: Arc::clone(&acls),
+                file: Arc::clone(&file),
+                superblock: superblock.clone(),
             },
-            lane_seqs,
+            cursors,
         );
         let inner = DbInner {
             path,
@@ -639,7 +611,7 @@ impl Db {
         }
     }
 
-    pub fn lane_for_account(&self, account_id: &str) -> LaneWriter {
+    fn lane_for_account(&self, account_id: &str) -> LaneWriter {
         let inner = self.state();
         let data_lanes = inner.superblock.data_lanes;
         let slot = (fnv1a(account_id.as_bytes()) % u64::from(data_lanes)) as u16;
@@ -918,19 +890,38 @@ impl Db {
                 .push(message);
         }
         let mut receipts = Vec::new();
-        for (account_id, mut messages) in groups {
-            while !messages.is_empty() {
-                let rest = messages.split_off(messages.len().min(1000));
-                let chunk = std::mem::replace(&mut messages, rest);
-                let mut records = Vec::new();
-                let mut decoded = Vec::new();
-                for message in chunk {
-                    let (batch, mut messages, _) = self.prepare_blobbed(message)?;
-                    records.extend(batch.records);
-                    decoded.append(&mut messages);
+        for (account_id, messages) in groups {
+            let mut records = Vec::new();
+            let mut decoded = Vec::new();
+            for message in messages {
+                let (batch, mut batch_decoded, _) = self.prepare_blobbed(message)?;
+                if batch.records.len() > MAX_RECORDS_PER_BATCH as usize {
+                    return Err(StoreError::invalid_batch(format!(
+                        "too many records: {}",
+                        batch.records.len()
+                    )));
                 }
-                let batch = NewBatch::new(records);
-                receipts.push(self.append_prepared(&account_id, batch, decoded).await?);
+                if !records.is_empty()
+                    && records.len() + batch.records.len() > MAX_RECORDS_PER_BATCH as usize
+                {
+                    let flush_records = std::mem::take(&mut records);
+                    let flush_decoded = std::mem::take(&mut decoded);
+                    receipts.push(
+                        self.append_prepared(
+                            &account_id,
+                            NewBatch::new(flush_records),
+                            flush_decoded,
+                        )
+                        .await?,
+                    );
+                }
+                records.extend(batch.records);
+                decoded.append(&mut batch_decoded);
+            }
+            if !records.is_empty() {
+                receipts.push(
+                    self.append_prepared(&account_id, NewBatch::new(records), decoded).await?,
+                );
             }
         }
         Ok(receipts)
@@ -977,7 +968,8 @@ impl Db {
         if account_id.is_empty() {
             return Err(StoreError::Config("empty account id".into()));
         }
-        let decoded_messages = validate_batch(account_id, &batch)?;
+        let inner = self.state();
+        let decoded_messages = validate_batch(account_id, &batch, &inner.index)?;
         self.append_prepared(account_id, batch, decoded_messages)
             .await
     }
@@ -1040,9 +1032,26 @@ impl Db {
         wait_apply: bool,
     ) -> Result<Receipt, StoreError> {
         let batch = Arc::new(batch);
-        let receipt = lane.append(Arc::clone(&batch)).await?;
+        let inner = self.state();
+        let apply_sender = inner.apply.sender(lane.lane_id()).clone();
+        let hook_lane = lane.lane_id();
+        let hook_batch = Arc::clone(&batch);
+        let (apply_reply, apply_receiver) = futures_channel::oneshot::channel();
+        let hook = Box::new(move |receipt: Receipt| {
+            apply_sender
+                .send(ApplyCommand::Job(ApplyJob {
+                    lane_id: hook_lane,
+                    seq: receipt.seq,
+                    batch_offset: receipt.offset,
+                    batch_len: receipt.total_len,
+                    batch: hook_batch,
+                    decoded_messages,
+                    reply: apply_reply,
+                }))
+                .map_err(|_| StoreError::Internal("apply worker stopped".into()))
+        });
+        let receipt = lane.append_with_hook(Arc::clone(&batch), hook).await?;
         if !wait_apply {
-            let inner = self.state();
             for (record_index, record) in batch.records.iter().enumerate() {
                 if record.kind == KIND_MESSAGE {
                     inner.catalog.insert(
@@ -1064,27 +1073,12 @@ impl Db {
                 }
             }
         }
-        let apply = &self.state().apply;
         if wait_apply {
-            apply
-                .submit(
-                    receipt.lane_id,
-                    receipt.seq,
-                    receipt.offset,
-                    receipt.total_len,
-                    batch,
-                    decoded_messages,
-                )
-                .await?;
+            apply_receiver
+                .await
+                .map_err(|_| StoreError::Internal("apply worker stopped".into()))??;
         } else {
-            apply.submit_detached(
-                receipt.lane_id,
-                receipt.seq,
-                receipt.offset,
-                receipt.total_len,
-                batch,
-                decoded_messages,
-            )?;
+            drop(apply_receiver);
         }
         Ok(receipt)
     }
@@ -1196,31 +1190,32 @@ impl Db {
 
     pub fn shared_folders(&self, account_id: &str) -> Vec<(String, Folder)> {
         let inner = self.state();
-        let acls = inner.acls.read();
+        let grants = {
+            let acls = inner.acls.read();
+            acls.iter()
+                .filter_map(|(key, permissions)| {
+                    if permissions & acl::READ == 0 {
+                        return None;
+                    }
+                    let mut parts = key.split('\u{0}');
+                    let owner = parts.next()?;
+                    let folder = parts.next()?;
+                    let grantee = parts.next()?;
+                    if grantee != account_id {
+                        return None;
+                    }
+                    Some((owner.to_string(), folder.to_string()))
+                })
+                .collect::<Vec<_>>()
+        };
         let folders = inner.folders.read();
-        let mut shared = Vec::new();
-        for (key, permissions) in acls.iter() {
-            if permissions & acl::READ == 0 {
-                continue;
-            }
-            let mut parts = key.split('\u{0}');
-            let Some(owner) = parts.next() else {
-                continue;
-            };
-            let Some(folder) = parts.next() else {
-                continue;
-            };
-            let Some(grantee) = parts.next() else {
-                continue;
-            };
-            if grantee != account_id {
-                continue;
-            }
-            if let Some(folder) = folders.get(owner).and_then(|map| map.get(folder)) {
-                shared.push((owner.to_string(), folder.clone()));
-            }
-        }
-        shared
+        grants
+            .into_iter()
+            .filter_map(|(owner, folder)| {
+                let found = folders.get(&owner).and_then(|map| map.get(&folder))?;
+                Some((owner, found.clone()))
+            })
+            .collect()
     }
 
     pub fn acl_permissions(&self, owner: &str, folder: &str, grantee: &str) -> u64 {
@@ -1831,6 +1826,7 @@ impl Db {
 
     pub async fn compact(&self) -> Result<StoreStats, StoreError> {
         let _gate = self.gate.write().await;
+        self.state().apply.barrier().await?;
         let old = self.state();
         let path = old.path.clone();
         let file_name = path
@@ -1963,7 +1959,7 @@ async fn encode_snapshot(snapshot: Snapshot) -> Result<Vec<u8>, StoreError> {
         .map_err(|_| StoreError::Internal("snapshot encode worker stopped".into()))?
 }
 
-fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> ApplyHandle {
+fn spawn_apply_worker(context: ApplyContext, cursors: HashMap<u16, ApplyCursor>) -> ApplyHandle {
     let workers = std::thread::available_parallelism()
         .map(|value| value.get().clamp(1, 8))
         .unwrap_or(1);
@@ -1972,10 +1968,10 @@ fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> Ap
     for index in 0..workers {
         let (tx, rx) = unbounded();
         let context = context.clone();
-        let next_seqs = next_seqs.clone();
+        let cursors = cursors.clone();
         let join = std::thread::Builder::new()
             .name(format!("tide-index-apply-{index}"))
-            .spawn(move || run_apply_worker(context, next_seqs, rx))
+            .spawn(move || run_apply_worker(context, cursors, rx))
             .expect("apply worker");
         txs.push(tx);
         joins.push(join);
@@ -1988,7 +1984,7 @@ fn spawn_apply_worker(context: ApplyContext, next_seqs: HashMap<u16, u64>) -> Ap
 
 fn run_apply_worker(
     context: ApplyContext,
-    mut next_seqs: HashMap<u16, u64>,
+    mut cursors: HashMap<u16, ApplyCursor>,
     rx: Receiver<ApplyCommand>,
 ) {
     let mut pending: HashMap<u16, BTreeMap<u64, ApplyJob>> = HashMap::new();
@@ -1996,27 +1992,155 @@ fn run_apply_worker(
         match command {
             ApplyCommand::Job(job) => {
                 pending.entry(job.lane_id).or_default().insert(job.seq, job);
-                process_apply_ready(&context, &mut next_seqs, &mut pending);
+                if let Err(error) = recover_lane_gaps(&context, &mut cursors, &mut pending) {
+                    fail_pending(&mut pending, &error);
+                }
+                process_apply_ready(&context, &mut cursors, &mut pending);
             }
             ApplyCommand::Barrier(reply) => {
-                process_apply_ready(&context, &mut next_seqs, &mut pending);
-                let _ = reply.send(());
+                let result = recover_lane_gaps(&context, &mut cursors, &mut pending);
+                if let Err(error) = &result {
+                    fail_pending(&mut pending, error);
+                }
+                process_apply_ready(&context, &mut cursors, &mut pending);
+                let _ = reply.send(result);
             }
             ApplyCommand::Shutdown => break,
         }
     }
 }
 
+fn recover_lane_gaps(
+    context: &ApplyContext,
+    cursors: &mut HashMap<u16, ApplyCursor>,
+    pending: &mut HashMap<u16, BTreeMap<u64, ApplyJob>>,
+) -> Result<(), StoreError> {
+    let lanes = pending.keys().copied().collect::<Vec<_>>();
+    for lane in lanes {
+        loop {
+            let Some(first_seq) = pending
+                .get(&lane)
+                .and_then(|jobs| jobs.keys().next().copied())
+            else {
+                break;
+            };
+            let Some(cursor) = cursors.get(&lane).copied() else {
+                return Err(StoreError::Internal(format!(
+                    "apply cursor missing for lane {lane}"
+                )));
+            };
+            if first_seq <= cursor.seq {
+                break;
+            }
+            let Some(decoded) =
+                read_lane_batch_at(context, lane, cursor.offset, cursor.seq)?
+            else {
+                return Err(StoreError::corrupt(format!(
+                    "missing apply job for lane {lane} seq {}",
+                    cursor.seq
+                )));
+            };
+            let total_len = decoded.total_len;
+            let mut decoded_messages = Vec::with_capacity(decoded.records.len());
+            for record in &decoded.records {
+                if record.kind == KIND_MESSAGE {
+                    decoded_messages.push(Some(Message::decode(&record.payload)?));
+                } else {
+                    decoded_messages.push(None);
+                }
+            }
+            let batch = Arc::new(NewBatch {
+                txn_id: decoded.txn_id,
+                records: decoded.records,
+            });
+            let (reply, receiver) = futures_channel::oneshot::channel();
+            drop(receiver);
+            let job = ApplyJob {
+                lane_id: lane,
+                seq: cursor.seq,
+                batch_offset: cursor.offset,
+                batch_len: total_len,
+                batch,
+                decoded_messages,
+                reply,
+            };
+            apply_job(context, &job)?;
+            let next = cursor.seq.saturating_add(1);
+            let offset = cursor.offset.saturating_add(total_len);
+            if let Some(cursor) = cursors.get_mut(&lane) {
+                cursor.seq = next;
+                cursor.offset = offset;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_lane_batch_at(
+    context: &ApplyContext,
+    lane: u16,
+    offset: u64,
+    expected_seq: u64,
+) -> Result<Option<DecodedBatch>, StoreError> {
+    let base = lane_base(&context.superblock, lane)?;
+    let data_start = base + LANE_HEADER_SIZE;
+    let data_end = base + context.superblock.lane_capacity;
+    if offset < data_start || offset.saturating_add(BATCH_HEADER_SIZE as u64) > data_end {
+        return Err(StoreError::corrupt(format!(
+            "lane {lane} offset {offset} outside data"
+        )));
+    }
+    let mut header = [0u8; BATCH_HEADER_SIZE];
+    context.file.read_exact_at(&mut header, offset)?;
+    if header.iter().all(|byte| *byte == 0) {
+        return Ok(None);
+    }
+    let total_len = peek_batch_len(&header)
+        .map_err(|error| StoreError::corrupt(format!("lane {lane} at {offset}: {error}")))?;
+    if offset.saturating_add(total_len) > data_end {
+        return Err(StoreError::corrupt(format!(
+            "lane {lane} batch at {offset} exceeds capacity"
+        )));
+    }
+    let total_len = usize::try_from(total_len)
+        .map_err(|_| StoreError::corrupt("batch length overflow"))?;
+    let mut bytes = vec![0u8; total_len];
+    context.file.read_exact_at(&mut bytes, offset)?;
+    let batch = decode_batch(&bytes)
+        .map_err(|error| StoreError::corrupt(format!("lane {lane} at {offset}: {error}")))?;
+    if batch.seq != expected_seq {
+        return Err(StoreError::corrupt(format!(
+            "lane {lane} seq mismatch at {offset}: expected {expected_seq}, got {}",
+            batch.seq
+        )));
+    }
+    Ok(Some(batch))
+}
+
+fn fail_pending(pending: &mut HashMap<u16, BTreeMap<u64, ApplyJob>>, error: &StoreError) {
+    let message = error.to_string();
+    for (_, jobs) in pending.drain() {
+        for (_, job) in jobs {
+            let _ = job
+                .reply
+                .send(Err(StoreError::Internal(message.clone())));
+        }
+    }
+}
+
 fn process_apply_ready(
     context: &ApplyContext,
-    next_seqs: &mut HashMap<u16, u64>,
+    cursors: &mut HashMap<u16, ApplyCursor>,
     pending: &mut HashMap<u16, BTreeMap<u64, ApplyJob>>,
 ) {
     loop {
         let mut progressed = false;
-        let lanes = next_seqs.keys().copied().collect::<Vec<_>>();
+        let lanes = cursors.keys().copied().collect::<Vec<_>>();
         for lane in lanes {
-            let next = next_seqs.get(&lane).copied().unwrap_or(0);
+            let Some(cursor) = cursors.get(&lane).copied() else {
+                continue;
+            };
+            let next = cursor.seq;
             let Some(jobs) = pending.get_mut(&lane) else {
                 continue;
             };
@@ -2025,7 +2149,12 @@ fn process_apply_ready(
             };
             let result = apply_job(context, &job);
             let _ = job.reply.send(result);
-            next_seqs.insert(lane, next.saturating_add(1));
+            let next_seq = next.saturating_add(1);
+            let next_offset = job.batch_offset.saturating_add(job.batch_len);
+            if let Some(cursor) = cursors.get_mut(&lane) {
+                cursor.seq = next_seq;
+                cursor.offset = next_offset;
+            }
             progressed = true;
             if jobs.is_empty() {
                 pending.remove(&lane);
@@ -2255,6 +2384,7 @@ fn initialize_file(file: &File, options: &StoreOptions) -> Result<(), StoreError
             seq: 1,
             checkpoint_seq: 0,
             checkpoint_head: base + LANE_HEADER_SIZE,
+            generation: 1,
         };
         write_all_at(file.as_raw_fd(), &header.encode(), base, true)?;
     }
@@ -2293,19 +2423,19 @@ fn read_lane_header(
     let header = match LaneHeader::decode(&bytes) {
         Ok(header) => header,
         Err(error) => {
-            if bytes.iter().all(|byte| *byte == 0) {
-                LaneHeader {
-                    lane_id,
-                    capacity: superblock.lane_capacity,
-                    head: data_start,
-                    seq: 1,
-                    checkpoint_seq: 0,
-                    checkpoint_head: data_start,
-                }
-            } else {
-                return Err(StoreError::corrupt(format!(
-                    "lane {lane_id} header is invalid: {error}"
-                )));
+            if !bytes.iter().all(|byte| *byte == 0) {
+                eprintln!(
+                    "lane {lane_id}: header is invalid ({error}), recovering by scanning lane"
+                );
+            }
+            LaneHeader {
+                lane_id,
+                capacity: superblock.lane_capacity,
+                head: data_start,
+                seq: 1,
+                checkpoint_seq: 0,
+                checkpoint_head: data_start,
+                generation: 0,
             }
         }
     };
@@ -2466,33 +2596,135 @@ fn encode_message(message: &Message) -> Result<Vec<u8>, StoreError> {
     Ok(out)
 }
 
-fn validate_batch(account_id: &str, batch: &NewBatch) -> Result<Vec<Option<Message>>, StoreError> {
+fn validate_batch(
+    account_id: &str,
+    batch: &NewBatch,
+    index: &ShardedIndex,
+) -> Result<Vec<Option<Message>>, StoreError> {
     if batch.records.is_empty() {
         return Err(StoreError::invalid_batch("empty batch"));
     }
     let mut messages = Vec::with_capacity(batch.records.len());
     for record in &batch.records {
-        if record.kind == KIND_MESSAGE {
-            let message = Message::decode(&record.payload)?;
-            if message.account_id != account_id {
-                return Err(StoreError::Config(
-                    "message account does not match batch account".into(),
-                ));
+        match record.kind {
+            KIND_MESSAGE => {
+                let message = Message::decode(&record.payload)?;
+                if message.account_id != account_id {
+                    return Err(StoreError::Config(
+                        "message account does not match batch account".into(),
+                    ));
+                }
+                if message.id != record.key {
+                    return Err(StoreError::Config(
+                        "message id does not match record key".into(),
+                    ));
+                }
+                messages.push(Some(message));
             }
-            if message.id != record.key {
-                return Err(StoreError::Config(
-                    "message id does not match record key".into(),
-                ));
+            KIND_DELETE => {
+                messages.push(None);
             }
-            messages.push(Some(message));
-        } else {
-            if record.kind == KIND_MOVE {
-                let _ = MovePayload::decode(&record.payload)?;
+            KIND_FLAGS => {
+                if decode_flags(&record.payload).is_none() {
+                    return Err(StoreError::invalid_batch("invalid flags payload"));
+                }
+                messages.push(None);
             }
-            messages.push(None);
+            KIND_MOVE => {
+                let payload = MovePayload::decode(&record.payload)?;
+                if payload.account_id != account_id {
+                    return Err(StoreError::Config(
+                        "move account does not match batch account".into(),
+                    ));
+                }
+                if index
+                    .get_meta(&record.key)
+                    .is_some_and(|meta| meta.account_id != account_id)
+                {
+                    return Err(StoreError::Config(
+                        "cross-account move is not supported".into(),
+                    ));
+                }
+                messages.push(None);
+            }
+            KIND_META => {
+                validate_meta_record(account_id, record)?;
+                messages.push(None);
+            }
+            KIND_NOTE => {
+                messages.push(None);
+            }
+            kind => {
+                return Err(StoreError::invalid_batch(format!(
+                    "unknown record kind {kind}"
+                )));
+            }
         }
     }
     Ok(messages)
+}
+
+fn validate_meta_record(account_id: &str, record: &Record) -> Result<(), StoreError> {
+    let key = record.key.as_str();
+    if let Some(rest) = key.strip_prefix("acl:") {
+        let mut parts = rest.split('\0');
+        let (Some(owner), Some(folder), Some(grantee)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(StoreError::invalid_batch("invalid acl key"));
+        };
+        if parts.next().is_some() || owner.is_empty() || folder.is_empty() || grantee.is_empty() {
+            return Err(StoreError::invalid_batch("invalid acl key"));
+        }
+        if owner != account_id {
+            return Err(StoreError::Config(
+                "acl owner does not match batch account".into(),
+            ));
+        }
+        validate_folder_name(folder)
+            .map_err(|error| StoreError::invalid_batch(error))?;
+        let _: AclRecord = bincode::deserialize(&record.payload)
+            .map_err(|error| StoreError::invalid_batch(format!("acl decode: {error}")))?;
+        return Ok(());
+    }
+    if let Some(name) = key.strip_prefix("folder:") {
+        validate_folder_name(name).map_err(|error| StoreError::invalid_batch(error))?;
+        let folder = FolderRecord::decode(&record.payload)?;
+        if folder.account_id != account_id {
+            return Err(StoreError::Config(
+                "folder account does not match batch account".into(),
+            ));
+        }
+        if folder.name != name {
+            return Err(StoreError::invalid_batch("folder name does not match key"));
+        }
+        return Ok(());
+    }
+    if let Some(id) = key.strip_prefix("embedding:") {
+        if id.is_empty() {
+            return Err(StoreError::invalid_batch("invalid embedding key"));
+        }
+        let _: EmbeddingRecord = bincode::deserialize(&record.payload)
+            .map_err(|error| StoreError::invalid_batch(format!("embedding decode: {error}")))?;
+        return Ok(());
+    }
+    if key.starts_with("blobref:") {
+        let reference = BlobRefRecord::decode(&record.payload)?;
+        if reference.message_id.is_empty() || reference.blob_id.is_empty() {
+            return Err(StoreError::invalid_batch("invalid blobref record"));
+        }
+        let expected = format!(
+            "blobref:{}:{}",
+            reference.message_id, reference.attachment_id
+        );
+        if key != expected {
+            return Err(StoreError::invalid_batch("blobref key mismatch"));
+        }
+        return Ok(());
+    }
+    Err(StoreError::invalid_batch(format!(
+        "unknown meta record key {key}"
+    )))
 }
 
 fn decode_flags(payload: &[u8]) -> Option<u64> {
@@ -3338,5 +3570,342 @@ mod tests {
             .unwrap();
         futures::executor::block_on(db.snapshot()).unwrap();
         assert_ne!(db.last_snapshot.lock().clone(), marker);
+    }
+
+    #[test]
+    fn compact_waits_for_detached_apply() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        futures::executor::block_on(db.append_message_fast(message(
+            "fast",
+            "alice",
+            "Fast before compact",
+            "body",
+        )))
+        .unwrap();
+        futures::executor::block_on(db.compact()).unwrap();
+        assert!(db.get_message("fast").unwrap().is_some());
+        drop(db);
+        let db = Db::open(&path, options()).unwrap();
+        let stored = db.get_message("fast").unwrap().unwrap();
+        assert_eq!(stored.subject, "Fast before compact");
+        assert_eq!(db.index_size(), 1);
+    }
+
+    #[test]
+    fn snapshot_after_fast_append_waits_apply_barrier() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        futures::executor::block_on(db.append_message_fast(message(
+            "fast",
+            "alice",
+            "Fast snapshot",
+            "body",
+        )))
+        .unwrap();
+        futures::executor::block_on(db.snapshot()).unwrap();
+        assert!(db.get_message("fast").unwrap().is_some());
+        assert_eq!(db.index_size(), 1);
+        drop(db);
+        let db = Db::open(&path, options()).unwrap();
+        assert_eq!(db.get_message("fast").unwrap().unwrap().subject, "Fast snapshot");
+        assert_eq!(db.index_size(), 1);
+    }
+
+    #[test]
+    fn shared_folders_does_not_deadlock_with_apply() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        futures::executor::block_on(db.create_folder("alice", "Shared")).unwrap();
+        futures::executor::block_on(db.set_acl("alice", "Shared", "bob", acl::READ)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let db = db.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let folders = db.shared_folders("bob");
+                    assert!(!folders.is_empty());
+                }
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut result = Ok(());
+                for index in 0..500u64 {
+                    let permissions = if index % 2 == 0 {
+                        acl::READ | acl::WRITE
+                    } else {
+                        acl::READ
+                    };
+                    if let Err(error) =
+                        futures::executor::block_on(db.set_acl("alice", "Shared", "bob", permissions))
+                    {
+                        result = Err(error.to_string());
+                        break;
+                    }
+                }
+                let _ = tx.send(result);
+            })
+        };
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("shared_folders/apply deadlock");
+        stop.store(true, Ordering::Relaxed);
+        let _ = reader.join();
+        let _ = writer.join();
+        result.unwrap();
+    }
+
+    #[test]
+    fn apply_recovers_missing_seq_from_lane() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let raw_message = message("gap", "alice", "Gap message", "body");
+        let batch = NewBatch::single(Record::message(
+            "gap",
+            encode_message(&raw_message).unwrap(),
+        ));
+        let lane = db.lane_for_account("alice");
+        let receipt = futures::executor::block_on(lane.append(Arc::new(batch))).unwrap();
+        assert_eq!(receipt.seq, 1);
+        futures::executor::block_on(db.append_message_fast(message(
+            "after",
+            "alice",
+            "After gap",
+            "body",
+        )))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = db.clone();
+        std::thread::spawn(move || {
+            let result = futures::executor::block_on(waiter.wait_applied())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("apply barrier hung after gap");
+        result.unwrap();
+        assert!(db.get_message("gap").unwrap().is_some());
+        assert!(db.get_message("after").unwrap().is_some());
+        assert_eq!(db.index_size(), 2);
+    }
+
+    #[test]
+    fn lane_header_slots_survive_torn_first_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Header", "body"))
+            .unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let lane_capacity = options().lane_capacity;
+        for lane_id in FIRST_DATA_LANE..options().data_lanes + FIRST_DATA_LANE {
+            let base = crate::format::LANES_OFFSET + u64::from(lane_id) * lane_capacity;
+            let start = base as usize;
+            bytes[start..start + 64].fill(0xAA);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let db = Db::open(&path, options()).unwrap();
+        assert_eq!(db.get_message("1").unwrap().unwrap().subject, "Header");
+        assert_eq!(db.index_size(), 1);
+    }
+
+    #[test]
+    fn lane_header_scan_recovers_when_all_copies_invalid() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Recovered", "body"))
+            .unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let lane_capacity = options().lane_capacity;
+        for lane_id in FIRST_DATA_LANE..options().data_lanes + FIRST_DATA_LANE {
+            let base = crate::format::LANES_OFFSET + u64::from(lane_id) * lane_capacity;
+            let start = base as usize;
+            bytes[start..start + LANE_HEADER_SIZE as usize].fill(0xCC);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let db = Db::open(&path, options()).unwrap();
+        assert_eq!(
+            db.get_message("1").unwrap().unwrap().subject,
+            "Recovered"
+        );
+        assert_eq!(db.index_size(), 1);
+    }
+
+    #[test]
+    fn corrupt_snapshot_falls_back_to_data_replay() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        db.append_message_blocking(message("1", "alice", "Snapshot", "body"))
+            .unwrap();
+        futures::executor::block_on(db.flush()).unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let lane_capacity = options().lane_capacity;
+        let index_base = crate::format::LANES_OFFSET + u64::from(INDEX_LANE) * lane_capacity;
+        let index_data = (index_base + LANE_HEADER_SIZE) as usize;
+        bytes[index_data + 80] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let db = Db::open(&path, options()).unwrap();
+        assert_eq!(db.get_message("1").unwrap().unwrap().subject, "Snapshot");
+        assert_eq!(db.index_size(), 1);
+    }
+
+    #[test]
+    fn rejects_corrupt_middle_header_and_last_batch_byte() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let first = db
+            .append_message_blocking(message("1", "alice", "First", "body"))
+            .unwrap();
+        db.append_message_blocking(message("2", "alice", "Second", "body"))
+            .unwrap();
+        let last = db
+            .append_message_blocking(message("3", "alice", "Third", "body"))
+            .unwrap();
+        drop(db);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut header_corrupt = bytes.clone();
+        header_corrupt[first.offset as usize + 10] ^= 0xFF;
+        std::fs::write(&path, &header_corrupt).unwrap();
+        assert!(Db::open(&path, options()).is_err());
+        let mut last_corrupt = bytes;
+        last_corrupt[last.offset as usize + 80] ^= 0xFF;
+        std::fs::write(&path, &last_corrupt).unwrap();
+        assert!(Db::open(&path, options()).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_batch_keys_before_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        futures::executor::block_on(db.create_folder("alice", "Shared")).unwrap();
+        let huge_grantee = "g".repeat(1024 * 1024 + 1);
+        let error = futures::executor::block_on(db.set_acl(
+            "alice",
+            "Shared",
+            &huge_grantee,
+            acl::READ,
+        ))
+        .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidBatch(_)));
+        let huge_id = "m".repeat(1024 * 1024 + 1);
+        let error = futures::executor::block_on(db.append_message(message(
+            &huge_id,
+            "alice",
+            "Huge",
+            "body",
+        )))
+        .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidBatch(_)));
+        assert_eq!(db.index_size(), 0);
+        drop(db);
+        let db = Db::open(&path, options()).unwrap();
+        assert!(
+            db.list_folders("alice")
+                .iter()
+                .any(|folder| folder.name == "Shared")
+        );
+    }
+
+    #[test]
+    fn bulk_blob_append_respects_record_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options().with_lane_capacity(32 * 1024 * 1024)).unwrap();
+        let mut messages = Vec::new();
+        for index in 0..500u64 {
+            let mut message = message(
+                &format!("blob-{index}"),
+                "alice",
+                "Bulk blobs",
+                "body",
+            );
+            for attachment in 0..10u32 {
+                message.attachments.push(tide_core::Attachment {
+                    filename: format!("file{attachment}.bin"),
+                    content_type: "application/octet-stream".into(),
+                    size: 1,
+                    data: b"x".to_vec(),
+                });
+            }
+            messages.push(message);
+        }
+        let receipts =
+            futures::executor::block_on(db.append_messages_with_blobs(messages)).unwrap();
+        assert!(receipts.len() >= 2);
+        assert_eq!(db.index_size(), 500);
+        drop(db);
+        let db = Db::open(&path, options()).unwrap();
+        assert_eq!(db.index_size(), 500);
+        assert_eq!(
+            futures::executor::block_on(db.get_attachment("blob-0", 0)).unwrap(),
+            Some(b"x".to_vec())
+        );
+    }
+
+    #[test]
+    fn validate_batch_rejects_account_scope_mismatches() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(&path, options()).unwrap();
+        let folder = FolderRecord::create("bob", "X", "custom").encode().unwrap();
+        let error = futures::executor::block_on(db.append_batch(
+            "alice",
+            NewBatch::single(Record::new(
+                KIND_META,
+                "folder:X",
+                folder,
+            )),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, StoreError::Config(_)));
+
+        let acl_payload = bincode::serialize(&AclRecord { permissions: acl::READ }).unwrap();
+        let error = futures::executor::block_on(db.append_batch(
+            "alice",
+            NewBatch::single(Record::new(
+                KIND_META,
+                "acl:bob\u{0}INBOX\u{0}alice",
+                acl_payload,
+            )),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, StoreError::Config(_)));
+
+        let move_payload = MovePayload {
+            account_id: "bob".into(),
+            mailbox: "Archive".into(),
+        }
+        .encode()
+        .unwrap();
+        let error = futures::executor::block_on(db.append_batch(
+            "alice",
+            NewBatch::single(Record::new(KIND_MOVE, "m1", move_payload)),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, StoreError::Config(_)));
+
+        let error = futures::executor::block_on(db.append_batch(
+            "alice",
+            NewBatch::single(Record::new(99, "x", Vec::new())),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, StoreError::InvalidBatch(_)));
+        assert_eq!(db.index_size(), 0);
     }
 }

@@ -10,7 +10,9 @@ use io_uring::{IoUring, opcode, types};
 
 use crate::batch::{DecodedBatch, NewBatch, encode_batch};
 use crate::error::StoreError;
-use crate::format::{LANE_HEADER_SIZE, LaneHeader};
+use crate::format::{
+    BATCH_FOOTER_SIZE, BATCH_HEADER_SIZE, LANE_HEADER_SIZE, LaneHeader,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
@@ -35,10 +37,14 @@ pub struct Receipt {
     pub durable: bool,
 }
 
+pub(crate) type CommitHook =
+    Box<dyn FnOnce(Receipt) -> Result<(), StoreError> + Send + 'static>;
+
 enum LaneCommand {
     Write {
         batch: Arc<NewBatch>,
         reply: oneshot::Sender<Result<Receipt, StoreError>>,
+        on_commit: Option<CommitHook>,
     },
     Checkpoint {
         reply: oneshot::Sender<Result<(), StoreError>>,
@@ -86,10 +92,30 @@ impl LaneWriter {
     }
 
     pub async fn append(&self, batch: Arc<NewBatch>) -> Result<Receipt, StoreError> {
+        self.append_with_commit(batch, None).await
+    }
+
+    pub(crate) async fn append_with_hook(
+        &self,
+        batch: Arc<NewBatch>,
+        on_commit: CommitHook,
+    ) -> Result<Receipt, StoreError> {
+        self.append_with_commit(batch, Some(on_commit)).await
+    }
+
+    async fn append_with_commit(
+        &self,
+        batch: Arc<NewBatch>,
+        on_commit: Option<CommitHook>,
+    ) -> Result<Receipt, StoreError> {
         let (reply, receiver) = oneshot::channel();
         self.handle
             .tx
-            .send(LaneCommand::Write { batch, reply })
+            .send(LaneCommand::Write {
+                batch,
+                reply,
+                on_commit,
+            })
             .map_err(|_| StoreError::LaneClosed {
                 lane: self.handle.lane_id,
             })?;
@@ -156,6 +182,7 @@ pub(crate) fn spawn_lane(
     seq: u64,
     checkpoint_head: u64,
     checkpoint_seq: u64,
+    generation: u64,
     durability: Durability,
 ) -> Result<LaneWriter, StoreError> {
     let (tx, rx) = unbounded();
@@ -173,6 +200,7 @@ pub(crate) fn spawn_lane(
                 seq,
                 checkpoint_head,
                 checkpoint_seq,
+                generation,
                 durability,
                 rx,
                 init_tx,
@@ -210,6 +238,7 @@ struct LaneState {
     seq: u64,
     checkpoint_head: u64,
     checkpoint_seq: u64,
+    generation: u64,
     durability: Durability,
 }
 
@@ -223,6 +252,7 @@ fn run_lane(
     seq: u64,
     checkpoint_head: u64,
     checkpoint_seq: u64,
+    generation: u64,
     durability: Durability,
     rx: Receiver<LaneCommand>,
     init_tx: mpsc::Sender<Result<(), StoreError>>,
@@ -239,6 +269,7 @@ fn run_lane(
         seq,
         checkpoint_head,
         checkpoint_seq,
+        generation,
         durability,
     };
     let mut ring = match IoUring::new(8) {
@@ -263,7 +294,12 @@ fn run_lane(
                 Err(_) => break,
             }
         };
-        let LaneCommand::Write { batch, reply } = command else {
+        let LaneCommand::Write {
+            batch,
+            reply,
+            on_commit,
+        } = command
+        else {
             if matches!(command, LaneCommand::Shutdown) {
                 break;
             }
@@ -271,10 +307,10 @@ fn run_lane(
             continue;
         };
         let mut group: Vec<GroupWrite> = Vec::new();
-        let mut current = Some((batch, reply));
+        let mut current = Some((batch, reply, on_commit));
         let mut total_bytes = 0u64;
         let mut group_seq = state.seq;
-        while let Some((batch, reply)) = current.take() {
+        while let Some((batch, reply, on_commit)) = current.take() {
             let encoded = match encode_batch(state.lane_id, group_seq, &batch) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -292,13 +328,21 @@ fn run_lane(
                         available,
                     }));
                 } else {
-                    pending.push_front(LaneCommand::Write { batch, reply });
+                    pending.push_front(LaneCommand::Write {
+                        batch,
+                        reply,
+                        on_commit,
+                    });
                     break;
                 }
                 continue;
             }
             if !group.is_empty() && total_bytes + length > MAX_GROUP_BYTES {
-                pending.push_front(LaneCommand::Write { batch, reply });
+                pending.push_front(LaneCommand::Write {
+                    batch,
+                    reply,
+                    on_commit,
+                });
                 break;
             }
             group.push(GroupWrite {
@@ -308,6 +352,7 @@ fn run_lane(
                 length,
                 records: batch.records.len(),
                 reply,
+                on_commit,
             });
             total_bytes += length;
             group_seq += 1;
@@ -315,7 +360,11 @@ fn run_lane(
                 break;
             }
             match rx.try_recv() {
-                Ok(LaneCommand::Write { batch, reply }) => current = Some((batch, reply)),
+                Ok(LaneCommand::Write {
+                    batch,
+                    reply,
+                    on_commit,
+                }) => current = Some((batch, reply, on_commit)),
                 Ok(other) => {
                     pending.push_back(other);
                     break;
@@ -347,17 +396,22 @@ fn run_lane(
         state.head += total_bytes;
         state.seq = group_seq;
         for item in group {
-            let _ = item.reply.send(Ok(Receipt {
+            let receipt = Receipt {
                 lane_id: state.lane_id,
                 seq: item.seq,
                 offset: item.offset,
                 total_len: item.length,
                 records: item.records,
                 durable: state.durability == Durability::DataSync,
-            }));
+            };
+            let result = match item.on_commit {
+                Some(hook) => hook(receipt.clone()).map(|_| receipt),
+                None => Ok(receipt),
+            };
+            let _ = item.reply.send(result);
         }
     }
-    let _ = persist_lane_header(&file, &state);
+    let _ = persist_lane_header(&file, &mut state);
 }
 
 fn handle_lane_command(file: &File, state: &mut LaneState, command: LaneCommand) {
@@ -392,12 +446,14 @@ struct GroupWrite {
     length: u64,
     records: usize,
     reply: oneshot::Sender<Result<Receipt, StoreError>>,
+    on_commit: Option<CommitHook>,
 }
 
 const MAX_GROUP_WRITES: usize = 64;
 const MAX_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 
-fn persist_lane_header(file: &File, state: &LaneState) -> Result<(), StoreError> {
+fn persist_lane_header(file: &File, state: &mut LaneState) -> Result<(), StoreError> {
+    state.generation = state.generation.saturating_add(1);
     let header = LaneHeader {
         lane_id: state.lane_id,
         capacity: state.capacity,
@@ -405,6 +461,7 @@ fn persist_lane_header(file: &File, state: &LaneState) -> Result<(), StoreError>
         seq: state.seq,
         checkpoint_seq: state.checkpoint_seq,
         checkpoint_head: state.checkpoint_head,
+        generation: state.generation,
     };
     write_all_at(file.as_raw_fd(), &header.encode(), state.base, true)?;
     Ok(())
@@ -573,21 +630,22 @@ pub(crate) fn replay_lane(
     let mut head = start_head.clamp(data_start, data_end);
     let mut seq = start_seq;
     let mut batches = Vec::new();
-    while head + 64 <= data_end {
+    while head + BATCH_HEADER_SIZE as u64 <= data_end {
         let offset = usize::try_from(head).map_err(|_| StoreError::corrupt("offset overflow"))?;
         let end = usize::try_from(data_end).map_err(|_| StoreError::corrupt("offset overflow"))?;
-        if offset + 64 > mmap.len() || end > mmap.len() {
+        if offset + BATCH_HEADER_SIZE > mmap.len() || end > mmap.len() {
             return Err(StoreError::corrupt("lane outside mmap"));
         }
-        let header = &mmap[offset..offset + 64];
+        let header = &mmap[offset..offset + BATCH_HEADER_SIZE];
         if header.iter().all(|byte| *byte == 0) {
             break;
         }
         let remaining = &mmap[offset..end];
+        let zero_start = zero_suffix_start(remaining);
         let total_len = match crate::batch::peek_batch_len(header) {
             Ok(value) => value,
             Err(error) => {
-                if zero_suffix_start(&remaining[..64]) < 64 {
+                if zero_start <= BATCH_HEADER_SIZE {
                     break;
                 }
                 return Err(StoreError::corrupt(format!(
@@ -600,17 +658,22 @@ pub(crate) fn replay_lane(
                 "batch at {head} exceeds lane capacity"
             )));
         }
-        let batch_end = usize::try_from(head + total_len)
-            .map_err(|_| StoreError::corrupt("batch end overflow"))?;
+        let total_len_usize = usize::try_from(total_len)
+            .map_err(|_| StoreError::corrupt("batch length overflow"))?;
+        let batch_end = offset
+            .checked_add(total_len_usize)
+            .ok_or_else(|| StoreError::corrupt("batch end overflow"))?;
         if batch_end > mmap.len() {
             return Err(StoreError::corrupt("batch outside mmap"));
         }
+        let footer_offset = total_len_usize - BATCH_FOOTER_SIZE;
+        let footer_zero = mmap[offset + footer_offset..batch_end]
+            .iter()
+            .all(|byte| *byte == 0);
         let decoded = match crate::batch::decode_batch(&mmap[offset..batch_end]) {
             Ok(value) => value,
             Err(error) => {
-                let total_len = usize::try_from(total_len)
-                    .map_err(|_| StoreError::corrupt("batch length overflow"))?;
-                if zero_suffix_start(remaining) < total_len {
+                if footer_zero && zero_start <= footer_offset {
                     break;
                 }
                 return Err(StoreError::corrupt(format!(
@@ -623,6 +686,57 @@ pub(crate) fn replay_lane(
         batches.push(decoded);
     }
     Ok((head, seq, batches))
+}
+
+pub(crate) fn replay_lane_tolerant(
+    mmap: &[u8],
+    base: u64,
+    capacity: u64,
+    start_head: u64,
+    start_seq: u64,
+) -> (u64, u64, Vec<DecodedBatch>) {
+    let data_start = base + LANE_HEADER_SIZE;
+    let data_end = base + capacity;
+    let mut head = start_head.clamp(data_start, data_end);
+    let mut seq = start_seq;
+    let mut batches = Vec::new();
+    while head + BATCH_HEADER_SIZE as u64 <= data_end {
+        let Ok(offset) = usize::try_from(head) else {
+            break;
+        };
+        let Ok(end) = usize::try_from(data_end) else {
+            break;
+        };
+        if offset + BATCH_HEADER_SIZE > mmap.len() || end > mmap.len() {
+            break;
+        }
+        let header = &mmap[offset..offset + BATCH_HEADER_SIZE];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let Ok(total_len) = crate::batch::peek_batch_len(header) else {
+            break;
+        };
+        if head + total_len > data_end {
+            break;
+        }
+        let Ok(total_len_usize) = usize::try_from(total_len) else {
+            break;
+        };
+        let Some(batch_end) = offset.checked_add(total_len_usize) else {
+            break;
+        };
+        if batch_end > mmap.len() {
+            break;
+        }
+        let Ok(decoded) = crate::batch::decode_batch(&mmap[offset..batch_end]) else {
+            break;
+        };
+        head += total_len;
+        seq = decoded.seq.saturating_add(1);
+        batches.push(decoded);
+    }
+    (head, seq, batches)
 }
 
 fn zero_suffix_start(bytes: &[u8]) -> usize {
@@ -651,6 +765,7 @@ mod tests {
             seq: 1,
             checkpoint_seq: 0,
             checkpoint_head: LANE_HEADER_SIZE,
+            generation: 1,
         };
         file.write_all_at(&header.encode(), 0).unwrap();
         let file = Arc::new(file);
@@ -663,6 +778,7 @@ mod tests {
             1,
             LANE_HEADER_SIZE,
             0,
+            1,
             Durability::DataSync,
         )
         .unwrap();
@@ -688,4 +804,119 @@ mod tests {
         assert_eq!(head, receipt.offset + receipt.total_len);
         assert_eq!(seq, 2);
     }
+
+    fn lane_buffer(capacity: u64) -> Vec<u8> {
+        vec![0u8; (LANE_HEADER_SIZE + capacity) as usize]
+    }
+
+    fn write_encoded(buffer: &mut [u8], offset: usize, encoded: &[u8]) {
+        buffer[offset..offset + encoded.len()].copy_from_slice(encoded);
+    }
+
+    fn encoded_note(seq: u64, key: &str) -> Vec<u8> {
+        encode_batch(
+            2,
+            seq,
+            &NewBatch::single(crate::batch::Record::note(key, vec![1, 2, 3])),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replay_rejects_corrupt_middle_header() {
+        let capacity = 1024 * 1024;
+        let mut buffer = lane_buffer(capacity);
+        let first = encoded_note(1, "a");
+        let second = encoded_note(2, "b");
+        let third = encoded_note(3, "c");
+        let offset1 = LANE_HEADER_SIZE as usize;
+        let offset2 = offset1 + first.len();
+        let offset3 = offset2 + second.len();
+        write_encoded(&mut buffer, offset1, &first);
+        write_encoded(&mut buffer, offset2, &second);
+        write_encoded(&mut buffer, offset3, &third);
+        buffer[offset2 + 10] ^= 0xFF;
+        let result = replay_lane(&buffer, 0, LANE_HEADER_SIZE + capacity, LANE_HEADER_SIZE, 1);
+        assert!(matches!(result, Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn replay_rejects_corrupt_last_batch_and_footer() {
+        let capacity = 1024 * 1024;
+        let mut buffer = lane_buffer(capacity);
+        let first = encoded_note(1, "a");
+        let second = encoded_note(2, "b");
+        let offset1 = LANE_HEADER_SIZE as usize;
+        let offset2 = offset1 + first.len();
+        write_encoded(&mut buffer, offset1, &first);
+        write_encoded(&mut buffer, offset2, &second);
+        buffer[offset2 + 80] ^= 0xFF;
+        assert!(matches!(
+            replay_lane(&buffer, 0, LANE_HEADER_SIZE + capacity, LANE_HEADER_SIZE, 1),
+            Err(StoreError::Corrupt(_))
+        ));
+        let mut footer_corrupt = lane_buffer(capacity);
+        write_encoded(&mut footer_corrupt, offset1, &first);
+        write_encoded(&mut footer_corrupt, offset2, &second);
+        let footer_byte = offset2 + second.len() - 40;
+        footer_corrupt[footer_byte] ^= 0xFF;
+        assert!(matches!(
+            replay_lane(
+                &footer_corrupt,
+                0,
+                LANE_HEADER_SIZE + capacity,
+                LANE_HEADER_SIZE,
+                1
+            ),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn replay_discards_true_torn_tail_and_keeps_valid_prefix() {
+        let capacity = 1024 * 1024;
+        let mut buffer = lane_buffer(capacity);
+        let first = encoded_note(1, "a");
+        let second = encoded_note(2, "b");
+        let offset1 = LANE_HEADER_SIZE as usize;
+        let offset2 = offset1 + first.len();
+        write_encoded(&mut buffer, offset1, &first);
+        write_encoded(&mut buffer, offset2, &second);
+        buffer[offset2 + 80..].fill(0);
+        let (head, seq, batches) = replay_lane(
+            &buffer,
+            0,
+            LANE_HEADER_SIZE + capacity,
+            LANE_HEADER_SIZE,
+            1,
+        )
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].seq, 1);
+        assert_eq!(head, offset2 as u64);
+        assert_eq!(seq, 2);
+    }
+
+    #[test]
+    fn tolerant_replay_stops_at_corruption() {
+        let capacity = 1024 * 1024;
+        let mut buffer = lane_buffer(capacity);
+        let first = encoded_note(1, "a");
+        let second = encoded_note(2, "b");
+        let offset1 = LANE_HEADER_SIZE as usize;
+        let offset2 = offset1 + first.len();
+        write_encoded(&mut buffer, offset1, &first);
+        write_encoded(&mut buffer, offset2, &second);
+        buffer[offset2 + 80] ^= 0xFF;
+        let (head, _, batches) = replay_lane_tolerant(
+            &buffer,
+            0,
+            LANE_HEADER_SIZE + capacity,
+            LANE_HEADER_SIZE,
+            1,
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(head, offset2 as u64);
+    }
+
 }
