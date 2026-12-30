@@ -71,9 +71,11 @@ Authorization: Bearer <token>
 
 `account_id` во всех запросах должен совпадать с аккаунтом токена. Исключение — ACL/shared-эндпоинты: `account_id` остаётся аккаунтом вызывающего, а `owner_account_id` задаёт владельца общей папки.
 
-`GET /metrics` не требует токена и отдаёт только счётчики/размеры; при публичном HTTP его нужно закрыть firewall или `metrics_enabled = false`.
+`GET /metrics` по умолчанию требует `X-Admin-Token` или `Authorization: Bearer <admin_token>` (`metrics_require_auth = true`); для публичных метрик нужно явно отключить проверку или закрыть firewall.
 
-Админ-эндпоинты требуют заголовок `X-Admin-Token`, равный `server.admin_token`. Если токен не задан, админ-API отключён.
+`GET /health` — liveness (200); `GET /ready` проверяет доступность БД/apply и возвращает 503 при ошибке.
+
+Админ-эндпоинты требуют заголовок `X-Admin-Token`, равный `server.admin_token` (не короче 8 байт, сравнение constant-time по SHA-256). Если токен не задан, админ-API отключён. Мутирующие admin-эндпоинты (`snapshot`, `compact`, `backup`, `gc-blobs`, `rescan`, `replica`) принимают только `POST`; `GET` даёт 405. Лимиты: `/v1/auth/*` — account_id ≤ 254, password ≤ 1024, refresh_token ≤ 128; `/v1/send` — не более 100 получателей; поиск — query ≤ 1024, subject/body/from ≤ 4096; `/v1/search/similar` — embedding 1..8192 finite значений.
 
 ## Поиск
 
@@ -111,8 +113,9 @@ SimilarRequest {
 }
 ```
 
-- `POST /v1/messages/embedding` сохраняет эмбеддинг (1..8192 значений) для письма своего аккаунта. Запись хранится как `META embedding:<id>`, попадает в снапшот (`SNAPSHOT_VERSION = 7`) и переживает компакцию.
-- `POST /v1/search/similar` считает косинусную близость к переданному вектору и возвращает тот же `SearchResponse`; `total` — число писем с эмбеддингами, подходящих под фильтры, до пагинации (при HNSW-режиме — число кандидатов, выданных ANN). Письма без эмбеддинга в выдачу не попадают.
+- `POST /v1/messages/embedding` сохраняет эмбеддинг (1..8192 значений) для письма своего аккаунта. Запись хранится как `META embedding:<id>`, попадает в снапшот (`SNAPSHOT_VERSION = 11`) и переживает компакцию.
+- `POST /v1/search/similar` считает косинусную близость к переданному вектору и возвращает тот же `SearchResponse`; `total` — точное число писем с эмбеддингами, подходящих под фильтры, до пагинации. Для запросов с фильтрами используется точный отбор кандидатов; без фильтров при >10k эмбеддингов — HNSW. Письма без эмбеддинга в выдачу не попадают.
+- Поиск/листинг выполняются в blocking-пуле (`spawn_blocking`), чтобы не блокировать io_uring event-loop.
 
 ## ACL на папки
 
@@ -123,7 +126,8 @@ AclListResponse { entries: Vec<AclEntry { owner_account_id, folder, grantee, per
 ```
 
 - Биты прав: `READ = 1`, `WRITE = 2`, `MANAGE = 4`; допустимы только эти биты, `0` снимает доступ.
-- `/v1/folders/acl/set`, `/list` и `/delete` требуют `MANAGE` (владелец папки имеет его всегда).
+- `/v1/folders/acl/set`, `/list` и `/delete` требуют `MANAGE` (владелец папки имеет его всегда). `grantee` — непустой адрес ≤ 254 без control/NUL; не-владелец не может выдавать права самому себе и биты, которых нет у него самого.
+- Перемещение (`/v1/messages/move`) валидирует имя и существование целевой папки, а для чужих сообщений — `WRITE` на целевую папку.
 - `/v1/mailboxes` добавляет папки, где у вызывающего есть `READ`; `Mailbox.account_id` — владелец общей папки, `id` имеет вид `<owner>:<folder>`.
 - `/v1/shared/messages/list` (`SharedListRequest { account_id, owner_account_id, mailbox, limit, offset, unread_only, include_deleted }`) требует `READ` и возвращает письма владельца.
 - `get` и скачивание вложений требуют `READ` на папке владельца; `flags`, `delete` и `move` требуют `WRITE`; `/v1/shared/messages/list` требует `READ`.

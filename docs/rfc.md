@@ -9,7 +9,7 @@
 | RFC 5321 | SMTP | Full |
 | RFC 5321 §4.4 | Trace `Received` | Full |
 | RFC 5321 §4.5.4.1 | `Received` loop limit | Full |
-| RFC 1870 | `SIZE` | Partial (входящий; outbound не отправляет `SIZE`) |
+| RFC 1870 | `SIZE` | Partial (входящий; outbound отправляет `SIZE=` при поддержке сервером) |
 | RFC 6152 | `8BITMIME` | Full |
 | RFC 6531/6532 | `SMTPUTF8` | Full |
 | RFC 2920 | `PIPELINING` | Partial (только рекламируется) |
@@ -32,7 +32,7 @@
 Что именно Partial:
 
 - **RFC 5321**: основной протокол, source-route stripping и address rewriting на входе; устаревшие `EXPN`/`ETRN`/`TURN` явно отклоняются с `502 5.5.1`.
-- **SIZE**: сервер объявляет `SIZE` и проверяет `MAIL FROM ... SIZE=`, но outbound не добавляет `SIZE=` в `MAIL FROM` и не учитывает лимит получателя.
+- **SIZE**: сервер объявляет `SIZE` и проверяет `MAIL FROM ... SIZE=`; outbound добавляет `SIZE=` при поддержке сервером, но не учитывает лимит получателя заранее.
 - **PIPELINING**: capability рекламируется в EHLO, но конвейерная обработка команд не реализована; сервер отвечает на команды последовательно.
 - **SMTPUTF8**: UTF-8 адреса, IDNA и NFC-нормализация local-part работают; outbound добавляет `SMTPUTF8`, а при его отсутствии перекодирует заголовки в RFC 2047 encoded-words. Non-ASCII envelope отклоняется без SMTPUTF8.
 - **BINARYMIME**: входящий `BODY=BINARYMIME` принимается только через `BDAT`, outbound использует `BDAT`, если сервер объявил `CHUNKING`, и `BODY=BINARYMIME` для бинарных тел.
@@ -43,7 +43,7 @@
 - **Source routes**: входящий source route отбрасывается при валидации адреса.
 - **BURL**: команда `BURL <url> [LAST]` только для submission. Поддерживаются `https://`, `imap://` с `UID` и `imap://` с `URLAUTH` через `URLFETCH`; allowlist хостов и TLS обязательны.
 
-BURL `https://` защищён от SSRF: только HTTPS, запрет приватных адресов и редиректов. BURL `imap://` работает через внутренний IMAP-клиент с STARTTLS/implicit TLS и allowlist хостов.
+BURL `https://` защищён от SSRF: только HTTPS, запрет private/loopback/link-local/reserved/transition адресов, запрет редиректов, лимит размера. BURL `imap://` работает через внутренний IMAP-клиент с TLS/STARTTLS, allowlist хостов, фиксированным портом, лимитом литерала до аллокации и connect/read timeout.
 
 ## Аутентификация почты
 
@@ -53,17 +53,17 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 | RFC 6376 | DKIM | Full (mail-auth) |
 | RFC 7489/9989 | DMARC | Full (mail-auth) |
 | RFC 8601 | Authentication-Results | Full |
-| RFC 8461 | MTA-STS | Full |
-| RFC 7672 | DANE | Full |
-| RFC 8460 | TLS-RPT | Full |
+| RFC 8461 | MTA-STS | Partial (enforce/fetch защищены; нет полного покрытия edge-кейсов) |
+| RFC 7672 | DANE | Partial (lookup `_25._tcp`, fail-closed; требуется DNSSEC-валидирующий resolver) |
+| RFC 8460 | TLS-RPT | Partial (success после handshake, `tlsa` policy-type; не все поля/кейсы) |
 | RFC 8617 | ARC | Full |
 | DKIM2 | draft | Full |
 
 Что именно Partial:
 
-- **MTA-STS**: enforce, загрузка политики, reporting через TLS-RPT, дисковый кеш с учётом `max_age`; ошибка TXT/HTTP-загрузки политики попадает в TLS-RPT как `sts-policy-fetch-error`.
-- **DANE**: TLSA usage 2 и 3, selector 0/1, matching 0/1/2 (SHA-512 включён); для DANE-TA дополнительно валидируется цепь через WebPKI с найденным trust anchor.
-- **TLS-RPT**: учитываются успешные TLS-сессии и сбои, включая MTA-STS; отчёт содержит `sending-mta-ip`, `receiving-mx-hostname`, `failure-reason-code` и агрегированные счётчики.
+- **MTA-STS**: enforce (доставка только на MX из политики), загрузка только HTTPS без редиректов/прокси с проверкой адресов, обязательная `version: STSv1`, дисковый кеш с `max_age`; ошибка TXT/HTTP-загрузки политики попадает в TLS-RPT как `sts-policy-fetch-error`.
+- **DANE**: TLSA lookup `_25._tcp.<mx>` usage 2 и 3, selector 0/1, matching 0/1/2 (SHA-512 включён); fail-closed при ошибках/NXDOMAIN; для DANE-TA дополнительно валидируется цепь через WebPKI с найденным trust anchor. **Ограничение:** системный resolver не валидирует DNSSEC, нужен внешний DNSSEC-валидирующий resolver.
+- **TLS-RPT**: success фиксируется после завершения handshake/проверки сертификата; отчёт содержит `sending-mta-ip`, `receiving-mx-hostname`, `failure-reason-code`; `mailto:` нормализуется; policy-type `tlsa` для DANE; отдельные поля/кейсы (policy_string) могут быть пустыми.
 - **ARC**: проверка входящих цепей и запечатывание следующего сета (`i=n+1`) при валидной цепи.
 - **DKIM2**: проверка входящих подписей, участие в DMARC, продолжение цепочки для своего домена и подпись новых сообщений.
 
@@ -104,4 +104,4 @@ BURL `https://` защищён от SSRF: только HTTPS, запрет пр�
 
 ## Приоритеты для следующего RFC-покрытия
 
-1. JMAP-совместимый шлюз и потоковая репликация — roadmap, сейчас не реализованы. IMAP не планируется.
+1. JMAP-совместимый шлюз — roadmap, сейчас не реализован. Потоковая репликация реализована. IMAP не планируется. Есть собственный sync-протокол (версия 2, курсор с epoch).

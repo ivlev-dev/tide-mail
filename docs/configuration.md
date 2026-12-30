@@ -50,8 +50,13 @@
 | `audit_log_path` | path? | файл audit log |
 | `fencing_path` | path? | общий lock-файл для primary/replica; обязателен для auto promotion |
 | `metrics_enabled` | bool | отдавать Prometheus `/metrics` (по умолчанию true) |
+| `metrics_require_auth` | bool | требовать `X-Admin-Token`/Bearer admin token для `/metrics` (по умолчанию true) |
+| `require_tls` | bool | запрещать plaintext AUTH/submission без TLS (по умолчанию true) |
+| `allow_plaintext_sync` | bool | разрешить sync без TLS только для разработки (по умолчанию false) |
+| `tls_handshake_timeout_secs` | u64 | таймаут TLS-accept/STARTTLS (1..300, по умолчанию 10) |
+| `smtp_data_bytes_per_minute` | u32 | лимит байт DATA на IP в минуту (по умолчанию 64 МиБ) |
 
-Конфиг загружается с `deny_unknown_fields`: неизвестный ключ — ошибка запуска. При первом создании `tide.toml` получает права `0600`. Валидируются адреса, уникальность listener-адресов, `workers` (1..1024), `token_ttl_hours`, `data_lanes`, дубли аккаунтов и обязательные поля секций. CORS по умолчанию закрыт (`Access-Control-Allow-Origin: null`).
+Конфиг загружается с `deny_unknown_fields`: неизвестный ключ — ошибка запуска. При первом создании `tide.toml` получает права `0600`; если существующий файл доступен группе/другим, при запуске выводится предупреждение. Валидируются адреса, уникальность listener-адресов, `workers` (1..1024), `token_ttl_hours`, `data_lanes`, дубли аккаунтов, `admin_token`/`replica.admin_token` (не короче 8 байт), placeholder-пароли (`change-me` и т.п.) и обязательные поля секций. CORS по умолчанию закрыт: заголовки `Access-Control-Allow-Origin`/`Access-Control-Allow-*` не отправляются; при открытом CORS добавляется `Vary: Origin`.
 
 ## `[tls]`
 
@@ -102,11 +107,12 @@ imap_starttls = false
 ## `[outbound]`
 
 ```toml
+relay_host = "smtp.relay.example.com"
 auth_user = "relay-user"
 auth_password = "relay-password"
 ```
 
-Если заданы оба ключа, outbound выполняет `AUTH LOGIN` только после успешного `STARTTLS`. Пара должна быть задана целиком; иначе конфиг не проходит валидацию.
+`AUTH LOGIN` выполняется только после успешного `STARTTLS`, повторного `EHLO` и проверки рекламы `AUTH`, и только для хоста, совпадающего с `relay_host` (smarthost); обычным MX-хостам получателей креды не отправляются. При заданных `auth_user`/`auth_password` `relay_host` обязателен; пара должна быть задана целиком, иначе конфиг не проходит валидацию.
 
 ## `[replica]`
 
@@ -158,7 +164,7 @@ dkim2 = true
 dkim2_selector = "dkim2"
 ```
 
-Ключ читается RSA PKCS#1/PKCS#8 PEM. `arc` включает запечатывание ARC, `dkim2` — подписи DKIM2.
+Ключ читается RSA PKCS#1/PKCS#8 PEM; при изменении файла (mtime/размер) ключ перечитывается без рестарта. `arc` включает запечатывание ARC, `dkim2` — подписи DKIM2. Подписываются только письма, у которых RFC5322.From принадлежит `domain`.
 
 ## `[[accounts]]`
 
@@ -168,7 +174,7 @@ password = "change-me"
 name = "Alice"
 ```
 
-Пароль хешируется Argon2id при старте; в памяти хранится только хеш.
+Пароль хешируется Argon2id при старте; в памяти хранится только хеш. Placeholder-пароли (`change-me`, `changeme`, `password`) отклоняются валидацией конфига. При первом запуске `deploy/tide.toml`/`SAMPLE_CONFIG` не содержат активного аккаунта — его нужно раскомментировать и задать реальный пароль.
 
 ## Переменные окружения
 

@@ -21,7 +21,7 @@ SMTP определяет `multipart/report` + `report-type=delivery-status` и 
 X-Tide-DSN: yes
 ```
 
-Письмо проходит обычную маршрутизацию/индексацию. `Original-Message-ID` доступен поиску по телу/заголовкам.
+Письмо проходит обычную маршрутизацию/индексацию. `Original-Message-ID` доступен в raw/заголовках; поисковый индекс покрывает subject/body/from/to/cc, но не произвольные заголовки (включая `Original-Message-ID`). Все заголовки и поля DSN санитизируются от CR/LF/control. NOTIFY-семантика: delayed-DSN подавляется, если NOTIFY не содержит DELAY или равен NEVER; failure-DSN подавляется, если NOTIFY не содержит FAILURE или равен NEVER; NXDOMAIN/null MX/DANE NXDOMAIN классифицируются как permanent failure с генерацией DSN.
 
 ## Конфигурация
 

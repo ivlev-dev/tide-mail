@@ -15,12 +15,12 @@ Tide Mail умеет держать горячую реплику на уров�
 hostname = "mail.local"
 data_path = "/data/mail.tide"
 blob_dir = "/data/blobs"
-admin_token = "change-me"
+admin_token_env = "TIDE_ADMIN_TOKEN"
 fencing_path = "/shared/tide/primary.lock"
 
 [replica]
 primary_url = "https://mail-primary.example.com:8080"
-# admin_token = "change-me"   # по умолчанию берётся server.admin_token
+# admin_token = "..."   # по умолчанию берётся server.admin_token; ≥8 символов
 poll_interval_ms = 1000
 auto_promote = true
 promote_after_secs = 30

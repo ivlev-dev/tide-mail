@@ -1,6 +1,6 @@
 # Attachments
 
-Все непустые вложения выносятся из `Message` в content-addressed blob-store (см. [blob-store.md](blob-store.md)). В записи сообщения остаются метаданные вложения и `data = []`, а также `blobref:`-ссылка; `raw` для таких сообщений очищается в хранилище и собирается при чтении через `tide_core::render_raw` (`Db::render_message`).
+Все непустые вложения выносятся из `Message` в content-addressed blob-store (см. [blob-store.md](blob-store.md)). В записи сообщения остаются метаданные вложения и `data = []`, а также `blobref:`-ссылка; оригинальный `raw` таких сообщений сохраняется отдельным blob и восстанавливается при чтении/компакции (`Db::render_message`), поэтому trace/auth-заголовки не теряются.
 
 ## Отправка с вложениями
 
@@ -46,7 +46,7 @@ Content-Disposition: attachment; filename="<filename>"
 
 ## Antivirus
 
-Вложения и сырое письмо проверяются antivirus-сканером до сохранения (SMTP, REST `/v1/send*`, sync `PUT_MESSAGE`). При недоступности сканера SMTP отвечает `451`, HTTP — `503`, sync — retryable `ERROR`; заражённое письмо отклоняется. Подробнее: [antivirus.md](antivirus.md).
+Вложения и сырое письмо проверяются antivirus-сканером до сохранения (SMTP, REST `/v1/send*`, sync `PUT_MESSAGE`) в синхронном режиме; в `async_scan` письмо сначала лежит в `Quarantine`. При недоступности сканера SMTP отвечает `451`, HTTP — `503`, sync — retryable `ERROR` (`UNAVAILABLE`); заражённое письмо отклоняется. Для писем с вложениями оригинальный raw сохраняется отдельным blob и восстанавливается при чтении/компакции (trace-заголовки не теряются). Подробнее: [antivirus.md](antivirus.md).
 
 ## Ограничения
 

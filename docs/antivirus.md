@@ -13,12 +13,12 @@ infected_folder = "Virus"
 ```
 
 - `async_scan = false` — письмо сканируется до ответа SMTP/API.
-- `async_scan = true` — входящее письмо сразу кладётся в `Quarantine`, SMTP отвечает `250`, фоновый поток сканирует:
-  - clean → `INBOX` (или `original_mailbox`, если задача его содержит);
+- `async_scan = true` — входящее письмо сразу кладётся в `Quarantine` (включая спам-письма), SMTP отвечает `250` только после успешной постановки задачи в очередь; при переполнении очереди письмо удаляется, ответ `451`. Фоновый поток сканирует:
+  - clean → `INBOX` (или `original_mailbox`: для спама — `Junk`);
   - infected → `infected_folder`;
-  - scanner error → остаётся в `Quarantine`.
+  - scanner error/недоступен → остаётся в `Quarantine`.
 
-Письма, уже лежащие в `Junk` или другой папке, clean-скан не переносит в `INBOX`: перемещение выполняется только для отправителя из карантина. Очередь сканирования ограничена 1024 задачами; при переполнении задача не ставится в очередь.
+Письма, уже лежащие в `Junk` или другой папке, clean-скан не переносит в `INBOX`: перемещение выполняется только для писем из `Quarantine`. Очередь сканирования ограничена 1024 задачами.
 
 Rescan существующих писем:
 
@@ -32,7 +32,7 @@ X-Admin-Token: ...
 ## Режимы
 
 - **ClamAV TCP**: `INSTREAM`-протокол на `clamav_addr` (обычно `127.0.0.1:3310`).
-- **External command**: команда получает письмо на stdin, печатает результат; признаки заражения — `FOUND` или ненулевой exit code.
+- **External command**: команда получает письмо на stdin, печатает результат; признаки заражения — `FOUND` в stdout. Ненулевой exit code, ошибка записи в stdin или таймаут (60 с, таймер стартует до записи stdin) трактуется как `Unavailable`, а не `Infected`.
 
 ```toml
 [antivirus]
@@ -62,7 +62,7 @@ blob_dir = "./data/blobs"
 - HTTP: `503` с сообщением сканера;
 - sync: `ERROR` с retryable-кодом `UNAVAILABLE`.
 
-`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; SMTP async и scan queue используют `quarantine_folder`. `ScanTask.original_mailbox` позволяет вернуть письмо в исходную папку; SMTP-путь передаёт исходную папку `INBOX`, поэтому clean-письмо возвращается туда.
+`quarantine_folder` и `infected_folder` берутся из `[antivirus]`; SMTP async и scan queue используют `quarantine_folder`. `ScanTask.original_mailbox` позволяет вернуть письмо в исходную папку; SMTP-путь передаёт исходную папку `INBOX` (или `Junk` для спама), поэтому clean-письмо возвращается туда. При недоступности сканера письмо остаётся/перемещается в `Quarantine`.
 
 ## Ограничения
 
