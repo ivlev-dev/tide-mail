@@ -1,5 +1,6 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,11 +25,98 @@ pub struct S3Config {
     pub allow_http: bool,
 }
 
+type S3Job = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send + 'static>;
+
+struct S3Worker {
+    tx: std::sync::Mutex<Option<crossbeam_channel::Sender<S3Job>>>,
+    join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl S3Worker {
+    fn new() -> Result<Self, StoreError> {
+        let (tx, rx) = crossbeam_channel::unbounded::<S3Job>();
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), StoreError>>();
+        let join = std::thread::Builder::new()
+            .name("tide-s3".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        let _ = init_tx.send(Ok(()));
+                        runtime
+                    }
+                    Err(error) => {
+                        let _ = init_tx.send(Err(StoreError::Io(error)));
+                        return;
+                    }
+                };
+                while let Ok(job) = rx.recv() {
+                    job(&runtime);
+                }
+            })
+            .map_err(StoreError::Io)?;
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = join.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = join.join();
+                return Err(StoreError::Internal("s3 worker failed to start".into()));
+            }
+        }
+        Ok(Self {
+            tx: std::sync::Mutex::new(Some(tx)),
+            join: std::sync::Mutex::new(Some(join)),
+        })
+    }
+
+    fn run<T, F>(&self, job: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&tokio::runtime::Runtime) -> Result<T, object_store::Error> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let wrapped: S3Job = Box::new(move |runtime| {
+            let _ = reply_tx.send(job(runtime));
+        });
+        let sender = self
+            .tx
+            .lock()
+            .map_err(|_| StoreError::Internal("s3 worker lock poisoned".into()))?
+            .clone()
+            .ok_or_else(|| StoreError::Internal("s3 worker stopped".into()))?;
+        sender
+            .send(wrapped)
+            .map_err(|_| StoreError::Internal("s3 worker stopped".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| StoreError::Internal("s3 worker stopped".into()))?
+            .map_err(|error| StoreError::Internal(error.to_string()))
+    }
+}
+
+impl Drop for S3Worker {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut join) = self.join.lock() {
+            if let Some(join) = join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
 enum Backend {
     Local(PathBuf),
     S3 {
         store: Arc<dyn ObjectStore>,
-        runtime: tokio::runtime::Runtime,
+        worker: S3Worker,
         prefix: String,
     },
 }
@@ -41,7 +129,10 @@ pub struct BlobStore {
 impl BlobStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
-        fs::create_dir_all(root.join("tmp"))?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root.join("tmp"))?;
         Ok(Self {
             backend: Arc::new(Backend::Local(root)),
         })
@@ -69,17 +160,26 @@ impl BlobStore {
         let store = builder
             .build()
             .map_err(|error| StoreError::Internal(error.to_string()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(StoreError::Io)?;
+        Self::from_store(Arc::new(store), config.prefix.trim_matches('/').to_string())
+    }
+
+    fn from_store(store: Arc<dyn ObjectStore>, prefix: String) -> Result<Self, StoreError> {
+        let worker = S3Worker::new()?;
         Ok(Self {
             backend: Arc::new(Backend::S3 {
-                store: Arc::new(store),
-                runtime,
-                prefix: config.prefix.trim_matches('/').to_string(),
+                store,
+                worker,
+                prefix,
             }),
         })
+    }
+
+    #[cfg(test)]
+    fn memory(prefix: &str) -> Result<Self, StoreError> {
+        Self::from_store(
+            Arc::new(object_store::memory::InMemory::new()),
+            prefix.to_string(),
+        )
     }
 
     pub fn put(&self, data: &[u8]) -> Result<String, StoreError> {
@@ -88,30 +188,50 @@ impl BlobStore {
             Backend::Local(root) => {
                 let path = local_path(root, &id);
                 if path.exists() {
-                    return Ok(id);
+                    if fs::read(&path).is_ok_and(|existing| hash(&existing) == id) {
+                        return Ok(id);
+                    }
+                    fs::remove_file(&path)?;
                 }
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+                    DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(parent)?;
                 }
                 let temp = root.join("tmp").join(format!("{}-{}", id, Uuid::new_v4()));
-                {
-                    let mut file = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&temp)?;
-                    file.write_all(data)?;
-                    file.sync_all()?;
+                let write_result = (|| -> Result<(), StoreError> {
+                    {
+                        let mut file = OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .open(&temp)?;
+                        file.write_all(data)?;
+                        file.sync_all()?;
+                    }
+                    fs::rename(&temp, &path)?;
+                    if let Some(parent) = path.parent() {
+                        File::open(parent)?.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = write_result {
+                    let _ = fs::remove_file(&temp);
+                    return Err(error);
                 }
-                fs::rename(&temp, &path)?;
             }
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
             } => {
-                runtime
-                    .block_on(store.put(&object_path(prefix, &id), data.to_vec().into()))
-                    .map_err(|error| StoreError::Internal(error.to_string()))?;
+                let store = Arc::clone(store);
+                let path = object_path(prefix, &id);
+                let payload = bytes::Bytes::from(data.to_vec());
+                worker.run(move |runtime| {
+                    runtime.block_on(async move { store.put(&path, payload.into()).await })
+                })?;
             }
         }
         Ok(id)
@@ -121,25 +241,33 @@ impl BlobStore {
         if !valid_id(id) {
             return Err(StoreError::Config("invalid blob id".into()));
         }
-        match self.backend.as_ref() {
+        let data = match self.backend.as_ref() {
             Backend::Local(root) => {
                 let mut file = File::open(local_path(root, id))?;
                 let mut data = Vec::new();
                 file.read_to_end(&mut data)?;
-                Ok(data)
+                data
             }
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
-            } => runtime
-                .block_on(async {
-                    let result = store.get(&object_path(prefix, id)).await?;
-                    result.bytes().await
-                })
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| StoreError::Internal(error.to_string())),
+            } => {
+                let store = Arc::clone(store);
+                let path = object_path(prefix, id);
+                worker.run(move |runtime| {
+                    runtime.block_on(async move {
+                        let result = store.get(&path).await?;
+                        let bytes = result.bytes().await?;
+                        Ok(bytes.to_vec())
+                    })
+                })?
+            }
+        };
+        if hash(&data) != id {
+            return Err(StoreError::corrupt(format!("blob {id} hash mismatch")));
         }
+        Ok(data)
     }
 
     pub fn size(&self, id: &str) -> Result<u64, StoreError> {
@@ -150,12 +278,15 @@ impl BlobStore {
             Backend::Local(root) => Ok(fs::metadata(local_path(root, id))?.len()),
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
-            } => runtime
-                .block_on(store.head(&object_path(prefix, id)))
-                .map(|meta| meta.size)
-                .map_err(|error| StoreError::Internal(error.to_string())),
+            } => {
+                let store = Arc::clone(store);
+                let path = object_path(prefix, id);
+                worker.run(move |runtime| {
+                    runtime.block_on(async move { store.head(&path).await.map(|meta| meta.size) })
+                })
+            }
         }
     }
 
@@ -173,28 +304,34 @@ impl BlobStore {
             }
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
-            } => runtime
-                .block_on(async {
-                    let path = object_path(prefix, id);
-                    let size = store.head(&path).await?.size;
-                    let end = offset.saturating_add(length).min(size);
-                    if offset >= end {
-                        return Ok(Vec::new());
-                    }
-                    let options = GetOptions {
-                        range: Some(GetRange::Bounded(offset..end)),
-                        ..GetOptions::default()
-                    };
-                    let result = store.get_opts(&path, options).await?;
-                    Ok(result.bytes().await?.to_vec())
+            } => {
+                let store = Arc::clone(store);
+                let path = object_path(prefix, id);
+                worker.run(move |runtime| {
+                    runtime.block_on(async move {
+                        let size = store.head(&path).await?.size;
+                        let end = offset.saturating_add(length).min(size);
+                        if offset >= end {
+                            return Ok(Vec::new());
+                        }
+                        let options = GetOptions {
+                            range: Some(GetRange::Bounded(offset..end)),
+                            ..GetOptions::default()
+                        };
+                        let result = store.get_opts(&path, options).await?;
+                        Ok(result.bytes().await?.to_vec())
+                    })
                 })
-                .map_err(|error: object_store::Error| StoreError::Internal(error.to_string())),
+            }
         }
     }
 
     pub fn path_for(&self, id: &str) -> Option<PathBuf> {
+        if !valid_id(id) {
+            return None;
+        }
         match self.backend.as_ref() {
             Backend::Local(root) => Some(local_path(root, id)),
             Backend::S3 { .. } => None,
@@ -214,12 +351,14 @@ impl BlobStore {
             }
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
             } => {
-                runtime
-                    .block_on(store.delete(&object_path(prefix, id)))
-                    .map_err(|error| StoreError::Internal(error.to_string()))?;
+                let store = Arc::clone(store);
+                let path = object_path(prefix, id);
+                worker.run(move |runtime| {
+                    runtime.block_on(async move { store.delete(&path).await })
+                })?;
             }
         }
         Ok(())
@@ -252,16 +391,17 @@ impl BlobStore {
             }
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
             } => {
+                let store = Arc::clone(store);
                 let prefix_path = if prefix.is_empty() {
                     None
                 } else {
                     Some(ObjectPath::from(prefix.as_str()))
                 };
-                runtime
-                    .block_on(async {
+                worker.run(move |runtime| {
+                    runtime.block_on(async move {
                         let mut stream = store.list(prefix_path.as_ref());
                         let mut ids = Vec::new();
                         while let Some(item) = stream.next().await {
@@ -271,26 +411,33 @@ impl BlobStore {
                                 ids.push(name);
                             }
                         }
-                        Ok::<_, object_store::Error>(ids)
+                        Ok(ids)
                     })
-                    .map_err(|error| StoreError::Internal(error.to_string()))
+                })
             }
         }
     }
 
     pub fn modified(&self, id: &str) -> Result<SystemTime, StoreError> {
+        if !valid_id(id) {
+            return Err(StoreError::Config("invalid blob id".into()));
+        }
         match self.backend.as_ref() {
             Backend::Local(root) => Ok(fs::metadata(local_path(root, id))?.modified()?),
             Backend::S3 {
                 store,
-                runtime,
+                worker,
                 prefix,
             } => {
-                let meta = runtime
-                    .block_on(store.head(&object_path(prefix, id)))
-                    .map_err(|error| StoreError::Internal(error.to_string()))?;
-                let seconds = meta.last_modified.timestamp().max(0) as u64;
-                Ok(UNIX_EPOCH + Duration::from_secs(seconds))
+                let store = Arc::clone(store);
+                let path = object_path(prefix, id);
+                worker.run(move |runtime| {
+                    runtime.block_on(async move {
+                        let meta = store.head(&path).await?;
+                        let seconds = meta.last_modified.timestamp().max(0) as u64;
+                        Ok(UNIX_EPOCH + Duration::from_secs(seconds))
+                    })
+                })
             }
         }
     }
@@ -384,5 +531,38 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(store.get(&first).unwrap(), b"hello");
         assert!(store.get("../etc/passwd").is_err());
+        assert!(store.path_for("../etc/passwd").is_none());
+        assert!(store.modified("../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn detects_corrupted_blob_and_repairs_existing_put() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(directory.path()).unwrap();
+        let id = store.put(b"hello").unwrap();
+        let path = store.path_for(&id).unwrap();
+        std::fs::write(&path, b"tampered").unwrap();
+        assert!(matches!(store.get(&id), Err(StoreError::Corrupt(_))));
+        assert_eq!(store.put(b"hello").unwrap(), id);
+        assert_eq!(store.get(&id).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn memory_backend_works_inside_async_runtime() {
+        let store = BlobStore::memory("mail").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let id = store.put(b"payload").unwrap();
+            assert_eq!(store.size(&id).unwrap(), 7);
+            assert_eq!(store.get(&id).unwrap(), b"payload");
+            assert_eq!(store.get_range(&id, 1, 3).unwrap(), b"ayl");
+            assert_eq!(store.list_ids().unwrap(), vec![id.clone()]);
+            assert!(store.modified(&id).is_ok());
+            store.remove(&id).unwrap();
+            assert!(store.get(&id).is_err());
+        });
     }
 }

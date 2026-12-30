@@ -295,8 +295,24 @@ pub fn decode_record_at(bytes: &[u8], record_index: usize) -> Result<Record, Sto
     if LittleEndian::read_u16(&footer[4..6]) != PROTOCOL_VERSION {
         return Err(StoreError::invalid_batch("footer version mismatch"));
     }
-    if read_u32(footer, 8) != header.total_len || read_u32(footer, 12) != header.record_count {
+    let footer_total = read_u32(footer, 8);
+    let footer_count = read_u32(footer, 12);
+    let footer_batch_crc = read_u32(footer, 16);
+    let footer_crc = read_u32(footer, 20);
+    let mut footer_copy = [0u8; BATCH_FOOTER_SIZE];
+    footer_copy.copy_from_slice(&footer[..BATCH_FOOTER_SIZE]);
+    write_u32(&mut footer_copy, 20, 0);
+    if crc32c::crc32c(&footer_copy) != footer_crc {
+        return Err(StoreError::invalid_batch("footer crc mismatch"));
+    }
+    if footer_total != header.total_len || footer_count != header.record_count {
         return Err(StoreError::invalid_batch("footer/header mismatch"));
+    }
+    if crc32c::crc32c(&bytes[..footer_offset]) != footer_batch_crc {
+        return Err(StoreError::invalid_batch("batch crc mismatch"));
+    }
+    if header.record_count > MAX_RECORDS_PER_BATCH {
+        return Err(StoreError::invalid_batch("too many records"));
     }
     if record_index >= header.record_count as usize {
         return Err(StoreError::invalid_batch("record index out of bounds"));
@@ -551,6 +567,22 @@ mod tests {
         assert_eq!(record.kind, KIND_FLAGS);
         assert_eq!(record.key, "msg-1");
         assert!(decode_record_at(&encoded, 3).is_err());
+    }
+
+    #[test]
+    fn single_record_decode_checks_footer_and_batch_crc() {
+        let batch = sample_batch();
+        let encoded = encode_batch(3, 11, &batch).unwrap();
+        let footer_start = encoded.len() - BATCH_FOOTER_SIZE;
+        let mut footer_crc_damaged = encoded.clone();
+        footer_crc_damaged[footer_start + 20] ^= 0xFF;
+        assert!(decode_record_at(&footer_crc_damaged, 0).is_err());
+        let mut batch_crc_damaged = encoded.clone();
+        batch_crc_damaged[footer_start + 16] ^= 0xFF;
+        assert!(decode_record_at(&batch_crc_damaged, 0).is_err());
+        let mut body_damaged = encoded;
+        body_damaged[BATCH_HEADER_SIZE + 8] ^= 0xFF;
+        assert!(decode_record_at(&body_damaged, 0).is_err());
     }
 
     #[test]

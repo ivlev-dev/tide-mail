@@ -10,9 +10,7 @@ use io_uring::{IoUring, opcode, types};
 
 use crate::batch::{DecodedBatch, NewBatch, encode_batch};
 use crate::error::StoreError;
-use crate::format::{
-    BATCH_FOOTER_SIZE, BATCH_HEADER_SIZE, LANE_HEADER_SIZE, LaneHeader,
-};
+use crate::format::{BATCH_FOOTER_SIZE, BATCH_HEADER_SIZE, LANE_HEADER_SIZE, LaneHeader};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Durability {
@@ -37,8 +35,7 @@ pub struct Receipt {
     pub durable: bool,
 }
 
-pub(crate) type CommitHook =
-    Box<dyn FnOnce(Receipt) -> Result<(), StoreError> + Send + 'static>;
+pub(crate) type CommitHook = Box<dyn FnOnce(Receipt) -> Result<(), StoreError> + Send + 'static>;
 
 enum LaneCommand {
     Write {
@@ -240,6 +237,7 @@ struct LaneState {
     checkpoint_seq: u64,
     generation: u64,
     durability: Durability,
+    poisoned: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,6 +269,7 @@ fn run_lane(
         checkpoint_seq,
         generation,
         durability,
+        poisoned: false,
     };
     let mut ring = match IoUring::new(8) {
         Ok(ring) => Some(ring),
@@ -294,17 +293,25 @@ fn run_lane(
                 Err(_) => break,
             }
         };
-        let LaneCommand::Write {
-            batch,
-            reply,
-            on_commit,
-        } = command
-        else {
-            if matches!(command, LaneCommand::Shutdown) {
-                break;
+        let (batch, reply, on_commit) = match command {
+            LaneCommand::Write {
+                batch,
+                reply,
+                on_commit,
+            } if !state.poisoned => (batch, reply, on_commit),
+            LaneCommand::Write { reply, .. } => {
+                let _ = reply.send(Err(StoreError::Internal(
+                    "lane is poisoned after a write failure".into(),
+                )));
+                continue;
             }
-            handle_lane_command(&file, &mut state, command);
-            continue;
+            other => {
+                if matches!(other, LaneCommand::Shutdown) {
+                    break;
+                }
+                handle_lane_command(&file, &mut state, other);
+                continue;
+            }
         };
         let mut group: Vec<GroupWrite> = Vec::new();
         let mut current = Some((batch, reply, on_commit));
@@ -387,7 +394,13 @@ fn run_lane(
             state.head,
             state.durability == Durability::DataSync,
         ) {
-            let message = error.to_string();
+            let cleared = zero_range(state.fd, state.head, total_bytes).is_ok();
+            state.poisoned = true;
+            let message = if cleared {
+                error.to_string()
+            } else {
+                format!("{error}; failed to clear partial tail")
+            };
             for item in group {
                 let _ = item.reply.send(Err(StoreError::Internal(message.clone())));
             }
@@ -609,6 +622,22 @@ fn submit_and_wait(ring: &mut IoUring, count: usize) -> Result<(), StoreError> {
     }
 }
 
+fn zero_range(fd: RawFd, offset: u64, length: u64) -> Result<(), StoreError> {
+    if length == 0 {
+        return Ok(());
+    }
+    let zeros = vec![0u8; 64 * 1024];
+    let mut remaining = length;
+    let mut cursor = offset;
+    while remaining > 0 {
+        let chunk = remaining.min(zeros.len() as u64) as usize;
+        write_all_at(fd, &zeros[..chunk], cursor, true)?;
+        cursor = cursor.saturating_add(chunk as u64);
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_all_at(
     fd: RawFd,
     bytes: &[u8],
@@ -618,18 +647,21 @@ pub(crate) fn write_all_at(
     write_iovecs_sync(fd, &[bytes], offset, durable)
 }
 
-pub(crate) fn replay_lane(
+pub(crate) fn replay_lane_with<F>(
     mmap: &[u8],
     base: u64,
     capacity: u64,
     start_head: u64,
     start_seq: u64,
-) -> Result<(u64, u64, Vec<DecodedBatch>), StoreError> {
+    mut on_batch: F,
+) -> Result<(u64, u64), StoreError>
+where
+    F: FnMut(DecodedBatch, u64) -> Result<(), StoreError>,
+{
     let data_start = base + LANE_HEADER_SIZE;
     let data_end = base + capacity;
     let mut head = start_head.clamp(data_start, data_end);
     let mut seq = start_seq;
-    let mut batches = Vec::new();
     while head + BATCH_HEADER_SIZE as u64 <= data_end {
         let offset = usize::try_from(head).map_err(|_| StoreError::corrupt("offset overflow"))?;
         let end = usize::try_from(data_end).map_err(|_| StoreError::corrupt("offset overflow"))?;
@@ -640,12 +672,10 @@ pub(crate) fn replay_lane(
         if header.iter().all(|byte| *byte == 0) {
             break;
         }
-        let remaining = &mmap[offset..end];
-        let zero_start = zero_suffix_start(remaining);
         let total_len = match crate::batch::peek_batch_len(header) {
             Ok(value) => value,
             Err(error) => {
-                if zero_start <= BATCH_HEADER_SIZE {
+                if zero_suffix_start(&mmap[offset..end]) <= BATCH_HEADER_SIZE {
                     break;
                 }
                 return Err(StoreError::corrupt(format!(
@@ -658,8 +688,8 @@ pub(crate) fn replay_lane(
                 "batch at {head} exceeds lane capacity"
             )));
         }
-        let total_len_usize = usize::try_from(total_len)
-            .map_err(|_| StoreError::corrupt("batch length overflow"))?;
+        let total_len_usize =
+            usize::try_from(total_len).map_err(|_| StoreError::corrupt("batch length overflow"))?;
         let batch_end = offset
             .checked_add(total_len_usize)
             .ok_or_else(|| StoreError::corrupt("batch end overflow"))?;
@@ -673,7 +703,7 @@ pub(crate) fn replay_lane(
         let decoded = match crate::batch::decode_batch(&mmap[offset..batch_end]) {
             Ok(value) => value,
             Err(error) => {
-                if footer_zero && zero_start <= footer_offset {
+                if footer_zero && zero_suffix_start(&mmap[offset..end]) <= footer_offset {
                     break;
                 }
                 return Err(StoreError::corrupt(format!(
@@ -681,25 +711,45 @@ pub(crate) fn replay_lane(
                 )));
             }
         };
+        let batch_offset = head;
         head += total_len;
         seq = decoded.seq.saturating_add(1);
-        batches.push(decoded);
+        on_batch(decoded, batch_offset)?;
     }
-    Ok((head, seq, batches))
+    Ok((head, seq))
 }
 
-pub(crate) fn replay_lane_tolerant(
+#[cfg(test)]
+pub(crate) fn replay_lane(
     mmap: &[u8],
     base: u64,
     capacity: u64,
     start_head: u64,
     start_seq: u64,
-) -> (u64, u64, Vec<DecodedBatch>) {
+) -> Result<(u64, u64, Vec<DecodedBatch>), StoreError> {
+    let mut batches = Vec::new();
+    let (head, seq) = replay_lane_with(mmap, base, capacity, start_head, start_seq, |batch, _| {
+        batches.push(batch);
+        Ok(())
+    })?;
+    Ok((head, seq, batches))
+}
+
+pub(crate) fn replay_lane_tolerant_with<F>(
+    mmap: &[u8],
+    base: u64,
+    capacity: u64,
+    start_head: u64,
+    start_seq: u64,
+    mut on_batch: F,
+) -> (u64, u64)
+where
+    F: FnMut(DecodedBatch, u64),
+{
     let data_start = base + LANE_HEADER_SIZE;
     let data_end = base + capacity;
     let mut head = start_head.clamp(data_start, data_end);
     let mut seq = start_seq;
-    let mut batches = Vec::new();
     while head + BATCH_HEADER_SIZE as u64 <= data_end {
         let Ok(offset) = usize::try_from(head) else {
             break;
@@ -732,10 +782,27 @@ pub(crate) fn replay_lane_tolerant(
         let Ok(decoded) = crate::batch::decode_batch(&mmap[offset..batch_end]) else {
             break;
         };
+        let batch_offset = head;
         head += total_len;
         seq = decoded.seq.saturating_add(1);
-        batches.push(decoded);
+        on_batch(decoded, batch_offset);
     }
+    (head, seq)
+}
+
+#[cfg(test)]
+pub(crate) fn replay_lane_tolerant(
+    mmap: &[u8],
+    base: u64,
+    capacity: u64,
+    start_head: u64,
+    start_seq: u64,
+) -> (u64, u64, Vec<DecodedBatch>) {
+    let mut batches = Vec::new();
+    let (head, seq) =
+        replay_lane_tolerant_with(mmap, base, capacity, start_head, start_seq, |batch, _| {
+            batches.push(batch)
+        });
     (head, seq, batches)
 }
 
@@ -883,18 +950,36 @@ mod tests {
         write_encoded(&mut buffer, offset1, &first);
         write_encoded(&mut buffer, offset2, &second);
         buffer[offset2 + 80..].fill(0);
-        let (head, seq, batches) = replay_lane(
-            &buffer,
-            0,
-            LANE_HEADER_SIZE + capacity,
-            LANE_HEADER_SIZE,
-            1,
-        )
-        .unwrap();
+        let (head, seq, batches) =
+            replay_lane(&buffer, 0, LANE_HEADER_SIZE + capacity, LANE_HEADER_SIZE, 1).unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].seq, 1);
         assert_eq!(head, offset2 as u64);
         assert_eq!(seq, 2);
+    }
+
+    #[test]
+    fn clears_partial_write_tail_before_reusing_head() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lane.bin");
+        let capacity = 1024 * 1024;
+        let file = File::create(&path).unwrap();
+        file.set_len(LANE_HEADER_SIZE + capacity).unwrap();
+        let first = encoded_note(1, "a");
+        let second = encoded_note(2, "b");
+        let offset1 = LANE_HEADER_SIZE as usize;
+        let offset2 = offset1 + first.len();
+        file.write_all_at(&first, offset1 as u64).unwrap();
+        let partial = &second[..second.len() / 2];
+        file.write_all_at(partial, offset2 as u64).unwrap();
+        zero_range(file.as_raw_fd(), offset2 as u64, second.len() as u64).unwrap();
+        file.write_all_at(&second, offset2 as u64).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let (head, seq, batches) =
+            replay_lane(&bytes, 0, LANE_HEADER_SIZE + capacity, LANE_HEADER_SIZE, 1).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(seq, 3);
+        assert_eq!(head, (offset2 + second.len()) as u64);
     }
 
     #[test]
@@ -908,15 +993,9 @@ mod tests {
         write_encoded(&mut buffer, offset1, &first);
         write_encoded(&mut buffer, offset2, &second);
         buffer[offset2 + 80] ^= 0xFF;
-        let (head, _, batches) = replay_lane_tolerant(
-            &buffer,
-            0,
-            LANE_HEADER_SIZE + capacity,
-            LANE_HEADER_SIZE,
-            1,
-        );
+        let (head, _, batches) =
+            replay_lane_tolerant(&buffer, 0, LANE_HEADER_SIZE + capacity, LANE_HEADER_SIZE, 1);
         assert_eq!(batches.len(), 1);
         assert_eq!(head, offset2 as u64);
     }
-
 }

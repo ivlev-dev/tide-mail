@@ -317,8 +317,8 @@ mod tests {
         damaged_first[..LANE_HEADER_SLOT_SIZE].fill(0xAA);
         assert_eq!(LaneHeader::decode(&damaged_first).unwrap(), header);
         let mut damaged_second = encoded;
-        damaged_second[LANE_HEADER_SLOT_OFFSETS[1]
-            ..LANE_HEADER_SLOT_OFFSETS[1] + LANE_HEADER_SLOT_SIZE]
+        damaged_second
+            [LANE_HEADER_SLOT_OFFSETS[1]..LANE_HEADER_SLOT_OFFSETS[1] + LANE_HEADER_SLOT_SIZE]
             .fill(0xAA);
         assert_eq!(LaneHeader::decode(&damaged_second).unwrap(), header);
     }
@@ -329,8 +329,7 @@ mod tests {
         let newer = sample_header(9);
         let mut bytes = older.encode();
         let newer_bytes = newer.encode();
-        bytes[LANE_HEADER_SLOT_OFFSETS[1]
-            ..LANE_HEADER_SLOT_OFFSETS[1] + LANE_HEADER_SLOT_SIZE]
+        bytes[LANE_HEADER_SLOT_OFFSETS[1]..LANE_HEADER_SLOT_OFFSETS[1] + LANE_HEADER_SLOT_SIZE]
             .copy_from_slice(
                 &newer_bytes[LANE_HEADER_SLOT_OFFSETS[1]
                     ..LANE_HEADER_SLOT_OFFSETS[1] + LANE_HEADER_SLOT_SIZE],

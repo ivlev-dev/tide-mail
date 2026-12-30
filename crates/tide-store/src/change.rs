@@ -123,10 +123,12 @@ pub struct ChangesPage {
     pub next_seq: u64,
     pub has_more: bool,
     pub history_lost: bool,
+    pub epoch: [u8; 16],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncCursor {
     pub lane: u16,
     pub seq: u64,
+    pub epoch: [u8; 16],
 }
