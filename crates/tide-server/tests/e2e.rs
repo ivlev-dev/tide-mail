@@ -56,7 +56,7 @@ submission_addr = ""
 sync_addr = "127.0.0.1:{sync_port}"
 token_ttl_hours = 24
 outbound_enabled = false
-admin_token = "admin"
+admin_token = "test-admin-token"
 
 [tls]
 self_signed = false
@@ -137,7 +137,7 @@ fn http_request(
 fn admin_request(address: &str, path: &str) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect(address).unwrap();
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nX-Admin-Token: admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nX-Admin-Token: test-admin-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).unwrap();
     let mut response = Vec::new();
@@ -488,7 +488,13 @@ fn smtp_http_and_sync_end_to_end() {
     assert_eq!(status, 200);
     assert_eq!(SearchResponse::decode(&body).unwrap().hits.len(), 1);
 
-    let (status, body) = http_request(&server.http, "GET", "/metrics", None, b"");
+    let (status, body) = http_request(
+        &server.http,
+        "GET",
+        "/metrics",
+        Some("test-admin-token"),
+        b"",
+    );
     assert_eq!(status, 200);
     let metrics = String::from_utf8_lossy(&body);
     assert!(metrics.contains("tide_http_requests_total"));
@@ -515,7 +521,7 @@ submission_addr = ""
 sync_addr = ""
 token_ttl_hours = 24
 outbound_enabled = false
-admin_token = "admin"
+admin_token = "test-admin-token"
 
 [tls]
 self_signed = false
@@ -531,7 +537,7 @@ enabled = false
 
 [replica]
 primary_url = "http://{primary}"
-admin_token = "admin"
+admin_token = "test-admin-token"
 poll_interval_ms = 50
 auto_promote = false
 allow_http = true
@@ -603,7 +609,7 @@ submission_addr = ""
 sync_addr = ""
 token_ttl_hours = 24
 outbound_enabled = false
-admin_token = "admin"
+admin_token = "test-admin-token"
 
 [tls]
 self_signed = false
@@ -619,7 +625,7 @@ enabled = false
 
 [replica]
 primary_url = "http://{primary}"
-admin_token = "admin"
+admin_token = "test-admin-token"
 poll_interval_ms = 50
 auto_promote = true
 promote_after_secs = 1

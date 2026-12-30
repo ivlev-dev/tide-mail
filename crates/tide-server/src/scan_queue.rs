@@ -170,7 +170,7 @@ fn process(
     let current_mailbox = message.mailbox.clone();
     match scanner.scan_checked(&message.raw) {
         ScanOutcome::Clean => {
-            if !task.from_quarantine || current_mailbox != quarantine {
+            if current_mailbox != quarantine {
                 return;
             }
             let target = task.original_mailbox.as_deref().unwrap_or(restore);
@@ -211,6 +211,26 @@ fn process(
                 "antivirus: scanner unavailable for {}: {reason}",
                 task.message_id
             );
+            if current_mailbox != quarantine {
+                if let Err(error) =
+                    futures::executor::block_on(db.ensure_default_folders(&task.account_id))
+                {
+                    eprintln!(
+                        "antivirus: failed to ensure folders for {}: {error}",
+                        task.account_id
+                    );
+                }
+                if let Err(error) = futures::executor::block_on(db.move_message(
+                    &task.message_id,
+                    &task.account_id,
+                    quarantine,
+                )) {
+                    eprintln!(
+                        "antivirus: failed to quarantine {}: {error}",
+                        task.message_id
+                    );
+                }
+            }
         }
     }
 }

@@ -312,11 +312,14 @@ impl SpamFilter for DnsblFilter {
                 continue;
             }
             let query = format!("{base}.{zone}");
-            let listing = cached_listing(&query).unwrap_or_else(|| {
-                let listing = query_listing(&query);
+            let listing = cached_listing(&query).or_else(|| {
+                let listing = query_listing(&query)?;
                 store_listing(&query, listing.listed, listing.reason.clone());
-                listing
+                Some(listing)
             });
+            let Some(listing) = listing else {
+                return SpamVerdict::default();
+            };
             if listing.listed {
                 let rule = match listing.reason.as_deref() {
                     Some(reason) if !reason.is_empty() => format!("dnsbl:{zone}:{reason}"),
@@ -421,10 +424,9 @@ fn store_listing(name: &str, listed: bool, reason: Option<String>) {
     );
 }
 
-fn query_listing(name: &str) -> CachedListing {
-    let listed = dns::resolve(name, dns::TYPE_A, Duration::from_millis(1500))
-        .map(|lookup| is_listed(&lookup.addresses))
-        .unwrap_or(false);
+fn query_listing(name: &str) -> Option<CachedListing> {
+    let lookup = dns::resolve(name, dns::TYPE_A, Duration::from_millis(1500))?;
+    let listed = is_listed(&lookup.addresses);
     let reason = if listed {
         dns::resolve(name, dns::TYPE_TXT, Duration::from_millis(800))
             .and_then(|lookup| first_reason(&lookup.texts))
@@ -436,11 +438,11 @@ fn query_listing(name: &str) -> CachedListing {
     } else {
         Duration::from_secs(300)
     };
-    CachedListing {
+    Some(CachedListing {
         listed,
         reason,
         expires: Instant::now() + ttl,
-    }
+    })
 }
 
 mod dns {
@@ -658,15 +660,19 @@ impl SpamFilter for ExternalFilter {
                 return verdict;
             }
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(error) = stdin.write_all(context.raw) {
-                eprintln!("spam external command `{program}`: stdin write failed: {error}");
-            }
-        }
+        let input = child.stdin.take().map(|mut stdin| {
+            let data = context.raw.to_vec();
+            std::thread::spawn(move || stdin.write_all(&data).is_ok())
+        });
         let Some(output) = wait_with_timeout(child, Duration::from_secs(60)) else {
             eprintln!("spam external command `{program}`: timed out or wait failed");
             return verdict;
         };
+        let input_ok = input.and_then(|handle| handle.join().ok()).unwrap_or(true);
+        if !input_ok {
+            eprintln!("spam external command `{program}`: stdin write failed");
+            return verdict;
+        }
         if !output.status.success() {
             eprintln!(
                 "spam external command `{program}`: exit status {}",
@@ -786,15 +792,13 @@ fn wait_with_timeout(mut child: Child, timeout: Duration) -> Option<Output> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
                 return None;
             }
         }

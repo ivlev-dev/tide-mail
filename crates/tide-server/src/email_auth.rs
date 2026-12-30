@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+
+use rand_core::{OsRng, RngCore};
 
 use parking_lot::Mutex;
 
@@ -22,8 +22,12 @@ use mail_auth::{
 pub struct Verification {
     pub header: String,
     pub spf_fail: bool,
+    pub spf_temp_error: bool,
+    pub spf_perm_error: bool,
     pub dkim_fail: bool,
     pub dmarc_fail: bool,
+    pub dmarc_temp_error: bool,
+    pub dmarc_perm_error: bool,
     pub dmarc: Option<DmarcInfo>,
 }
 
@@ -41,6 +45,13 @@ pub struct DmarcInfo {
     pub header_from: String,
     pub pct: u8,
     pub sampled_out: bool,
+    pub envelope_from: Option<String>,
+    pub dkim_domain: Option<String>,
+    pub spf_domain: Option<String>,
+    pub sp: Option<String>,
+    pub np: Option<String>,
+    pub t: Option<String>,
+    pub fo: Option<String>,
 }
 
 pub fn verify(
@@ -62,13 +73,7 @@ pub fn verify(
         let mail_from_domain = mail_from
             .rsplit_once('@')
             .map(|(_, domain)| domain)
-            .or_else(|| {
-                message
-                    .first_from_address()
-                    .rsplit_once('@')
-                    .map(|(_, domain)| domain)
-            })
-            .unwrap_or("");
+            .unwrap_or(helo.as_str());
         let arc = authenticator.verify_arc(&message).await;
         let dkim2 = authenticator
             .verify_dkim2(
@@ -108,10 +113,11 @@ pub fn verify(
                     .rsplit_once('@')
                     .map(|(_, domain)| domain.to_string())
                     .unwrap_or_else(|| mail_from_domain.to_string());
-                let pct = dmarc_pct(&resolver, policy_domain).await;
-                let enforce = policy_applies(&raw, pct);
+                let author_domain = output.domain();
+                let pct = dmarc_pct(&resolver, author_domain).await;
+                let enforce = policy_applies(pct);
                 let failed = matches!(output.result(), DmarcResult::Fail(_));
-                let policy = record.p.to_string();
+                let policy = output.policy().to_string();
                 let disposition = match (failed, enforce) {
                     (true, true) => policy.clone(),
                     (true, false) if policy == "reject" => "quarantine".to_string(),
@@ -129,6 +135,9 @@ pub fn verify(
                     record.ruf.iter().map(|uri| uri.uri().to_string()),
                 )
                 .await;
+                let dkim_domain = dkim
+                    .iter()
+                    .find_map(|entry| entry.signature().map(|signature| signature.d.clone()));
                 dmarc_info = Some(DmarcInfo {
                     domain: policy_domain.to_string(),
                     rua,
@@ -142,6 +151,17 @@ pub fn verify(
                     header_from,
                     pct,
                     sampled_out: failed && !enforce,
+                    envelope_from: Some(mail_from.clone()),
+                    dkim_domain,
+                    spf_domain: Some(spf.domain().to_string()),
+                    sp: Some(record.sp.to_string()),
+                    np: Some(record.np.to_string()),
+                    t: Some(if record.t {
+                        "y".to_string()
+                    } else {
+                        "n".to_string()
+                    }),
+                    fo: Some(failure_options_label(&record.fo)),
                 });
             }
         }
@@ -156,12 +176,20 @@ pub fn verify(
         Ok(Verification {
             header: rendered,
             spf_fail: matches!(spf.result(), SpfResult::Fail | SpfResult::SoftFail),
+            spf_temp_error: matches!(spf.result(), SpfResult::TempError),
+            spf_perm_error: matches!(spf.result(), SpfResult::PermError),
             dkim_fail: !dkim
                 .iter()
                 .any(|output| matches!(output.result(), DkimResult::Pass)),
             dmarc_fail: dmarc_info
                 .as_ref()
                 .is_some_and(|info| info.disposition == "reject"),
+            dmarc_temp_error: dmarc
+                .as_ref()
+                .is_some_and(|output| matches!(output.result(), DmarcResult::TempError(_))),
+            dmarc_perm_error: dmarc
+                .as_ref()
+                .is_some_and(|output| matches!(output.result(), DmarcResult::PermError(_))),
             dmarc: dmarc_info,
         })
     })
@@ -175,45 +203,29 @@ pub fn sign_outbound(
     raw: &[u8],
     authenticator: Option<&Arc<MessageAuthenticator>>,
 ) -> Result<Vec<u8>, String> {
-    let required = settings.is_enabled()
-        && from
-            .rsplit_once('@')
-            .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(&settings.domain));
-    let mut signed = if settings.is_enabled() {
-        match sign_dkim(settings, raw) {
-            Ok(value) => value,
-            Err(error) => {
-                if required {
-                    return Err(format!("DKIM signing failed: {error}"));
-                }
-                eprintln!("dkim signing {from}: {error}");
-                raw.to_vec()
-            }
-        }
-    } else {
-        raw.to_vec()
-    };
+    let from_domain = AuthenticatedMessage::parse(raw)
+        .map(|message| message.first_from_address().to_string())
+        .and_then(|address| {
+            address
+                .rsplit_once('@')
+                .map(|(_, domain)| domain.to_string())
+        });
+    let signable = settings.is_enabled()
+        && from_domain
+            .as_deref()
+            .is_some_and(|domain| domain.eq_ignore_ascii_case(&settings.domain));
+    if !signable {
+        return Ok(raw.to_vec());
+    }
+    let mut signed =
+        sign_dkim(settings, raw).map_err(|error| format!("DKIM signing failed: {error}"))?;
     if settings.arc {
-        match sign_arc(settings, hostname, &signed, authenticator) {
-            Ok(value) => signed = value,
-            Err(error) => {
-                if required {
-                    return Err(format!("ARC sealing failed: {error}"));
-                }
-                eprintln!("arc sealing {from}: {error}");
-            }
-        }
+        signed = sign_arc(settings, hostname, &signed, authenticator)
+            .map_err(|error| format!("ARC sealing failed: {error}"))?;
     }
     if settings.dkim2 {
-        match sign_dkim2(settings, from, recipients, &signed, authenticator) {
-            Ok(value) => signed = value,
-            Err(error) => {
-                if required {
-                    return Err(format!("DKIM2 signing failed: {error}"));
-                }
-                eprintln!("dkim2 signing {from}: {error}");
-            }
-        }
+        signed = sign_dkim2(settings, from, recipients, &signed, authenticator)
+            .map_err(|error| format!("DKIM2 signing failed: {error}"))?;
     }
     Ok(signed)
 }
@@ -379,19 +391,34 @@ async fn txt_records(resolver: &TokioResolver, name: &str) -> Vec<String> {
         .collect()
 }
 
-async fn dmarc_pct(resolver: &TokioResolver, domain: &str) -> u8 {
-    let name = format!("_dmarc.{domain}");
-    for record in txt_records(resolver, &name).await {
-        let lower = record.to_ascii_lowercase();
-        if !lower.starts_with("v=dmarc1") {
-            continue;
-        }
-        for tag in record.split(';') {
-            if let Some(value) = tag.trim().strip_prefix("pct=") {
-                if let Ok(pct) = value.trim().parse::<u8>() {
-                    return pct.min(100);
+async fn dmarc_pct(resolver: &TokioResolver, author_domain: &str) -> u8 {
+    let normalized = author_domain.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return 100;
+    }
+    let mut candidates = vec![normalized.clone()];
+    let org = organizational_domain(&normalized);
+    if org != normalized {
+        candidates.push(org);
+    }
+    for domain in candidates {
+        let name = format!("_dmarc.{domain}");
+        for record in txt_records(resolver, &name).await {
+            let lower = record.to_ascii_lowercase();
+            if !lower.starts_with("v=dmarc1") {
+                continue;
+            }
+            for tag in record.split(';') {
+                let Some((key, value)) = tag.split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("pct") {
+                    if let Ok(pct) = value.trim().parse::<u8>() {
+                        return pct.min(100);
+                    }
                 }
             }
+            return 100;
         }
     }
     100
@@ -420,7 +447,15 @@ async fn authorize_destination(
     destination: &str,
     destination_domain: &str,
 ) -> Vec<String> {
-    if organizational_domain(policy_domain) == organizational_domain(destination_domain) {
+    let policy = policy_domain.trim_end_matches('.').to_ascii_lowercase();
+    let destination_host = destination_domain
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if destination_host == policy
+        || destination_host
+            .strip_suffix(&policy)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+    {
         return vec![destination.to_string()];
     }
     let name = format!("{policy_domain}._report._dmarc.{destination_domain}");
@@ -488,16 +523,28 @@ fn override_destinations(record: &str) -> Vec<String> {
     result
 }
 
-fn policy_applies(raw: &[u8], pct: u8) -> bool {
+fn policy_applies(pct: u8) -> bool {
     if pct >= 100 {
         return true;
     }
     if pct == 0 {
         return false;
     }
-    let mut hasher = DefaultHasher::new();
-    raw.hash(&mut hasher);
-    hasher.finish() % 100 < u64::from(pct)
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    let value = u64::from_le_bytes(bytes) % 100;
+    value < u64::from(pct)
+}
+
+fn failure_options_label(options: &mail_auth::dmarc::FailureOptions) -> String {
+    match options {
+        mail_auth::dmarc::FailureOptions::All => "0",
+        mail_auth::dmarc::FailureOptions::Any => "1",
+        mail_auth::dmarc::FailureOptions::Dkim => "d",
+        mail_auth::dmarc::FailureOptions::Spf => "s",
+        mail_auth::dmarc::FailureOptions::DkimSpf => "d:s",
+    }
+    .to_string()
 }
 
 fn result_label(result: &DmarcResult) -> String {
@@ -588,12 +635,10 @@ mod tests {
 
     #[test]
     fn applies_pct_sampling() {
-        assert!(policy_applies(b"message", 100));
-        assert!(!policy_applies(b"message", 0));
-        let sampled = (0..1000)
-            .filter(|index| policy_applies(index.to_string().as_bytes(), 50))
-            .count();
-        assert!((400..600).contains(&sampled));
+        assert!(policy_applies(100));
+        assert!(!policy_applies(0));
+        let sampled = (0..1000).filter(|_| policy_applies(50)).count();
+        assert!((350..650).contains(&sampled));
     }
 
     #[test]
@@ -643,16 +688,18 @@ mod tests {
             )
             .is_err()
         );
+        let foreign =
+            b"From: alice@other.com\r\nTo: bob@example.com\r\nSubject: x\r\n\r\nHello\r\n";
         let unsigned = sign_outbound(
             &settings,
             "mail.local",
             "alice@other.com",
             &["bob@example.com".to_string()],
-            raw,
+            foreign,
             None,
         )
         .unwrap();
-        assert_eq!(unsigned, raw.to_vec());
+        assert_eq!(unsigned, foreign.to_vec());
     }
 
     #[test]

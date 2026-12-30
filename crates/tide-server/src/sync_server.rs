@@ -8,7 +8,7 @@ use tide_proto::{
     BlobChunk, Cursor, Frame, PutMessagePayload, SyncChanges, SyncOperation, SyncPushResult,
     SyncReject, frame::frame_length, op_kind,
 };
-use tide_store::Db;
+use tide_store::{Db, validate_folder_name};
 use tide_sync::{ServerSession, SyncBackend, SyncError, backend::SyncAuth as AuthProvider};
 
 use crate::app::App;
@@ -18,6 +18,22 @@ use crate::virus_scan::VirusScanner;
 
 const TRANSACTION_TTL_SECS: i64 = 3600;
 const TRANSACTION_LIMIT: usize = 10_000;
+const MAX_SYNC_ID_LEN: usize = 256;
+const MAX_SYNC_FOLDER_LEN: usize = 255;
+
+fn validate_sync_id(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > MAX_SYNC_ID_LEN || value.chars().any(char::is_control) {
+        return Err("invalid message id".into());
+    }
+    Ok(())
+}
+
+fn validate_sync_folder(value: &str) -> Result<(), String> {
+    if value.len() > MAX_SYNC_FOLDER_LEN {
+        return Err("invalid folder name".into());
+    }
+    validate_folder_name(value)
+}
 
 pub struct StoreSyncBackend {
     db: Db,
@@ -122,9 +138,13 @@ impl SyncBackend for StoreSyncBackend {
                         if payload.account_id != account_id {
                             return Err(SyncError::Unauthorized("account mismatch".into()));
                         }
+                        validate_sync_folder(&payload.mailbox)
+                            .map_err(|message| SyncError::Backend(message.to_string()))?;
                         let message_id = if payload.message_id.is_empty() {
                             uuid::Uuid::new_v4().to_string()
                         } else {
+                            validate_sync_id(&payload.message_id)
+                                .map_err(|message| SyncError::Backend(message.to_string()))?;
                             payload.message_id
                         };
                         if let Some(owner) = self.db.message_account(&message_id) {
@@ -176,6 +196,14 @@ impl SyncBackend for StoreSyncBackend {
                 continue;
             }
             if operation.kind != op_kind::PUT_MESSAGE {
+                if let Err(message) = validate_sync_id(&operation.message_id) {
+                    rejected.push(SyncReject {
+                        message_id: operation.message_id,
+                        code: 400,
+                        message,
+                    });
+                    continue;
+                }
                 match self.db.message_account(&operation.message_id) {
                     Some(owner) if owner == account_id => {}
                     Some(_) => {
@@ -209,12 +237,35 @@ impl SyncBackend for StoreSyncBackend {
                     futures::executor::block_on(self.db.delete_message(&operation.message_id))
                         .map(|_| ())
                 }
-                op_kind::MOVE => futures::executor::block_on(self.db.move_message(
-                    &operation.message_id,
-                    account_id,
-                    &operation.mailbox,
-                ))
-                .map(|_| ()),
+                op_kind::MOVE => {
+                    if let Err(message) = validate_sync_folder(&operation.mailbox) {
+                        rejected.push(SyncReject {
+                            message_id: operation.message_id,
+                            code: 400,
+                            message,
+                        });
+                        continue;
+                    }
+                    if !self
+                        .db
+                        .list_folders(account_id)
+                        .iter()
+                        .any(|folder| folder.name == operation.mailbox)
+                    {
+                        rejected.push(SyncReject {
+                            message_id: operation.message_id,
+                            code: 404,
+                            message: "folder not found".into(),
+                        });
+                        continue;
+                    }
+                    futures::executor::block_on(self.db.move_message(
+                        &operation.message_id,
+                        account_id,
+                        &operation.mailbox,
+                    ))
+                    .map(|_| ())
+                }
                 _ => {
                     rejected.push(SyncReject {
                         message_id: operation.message_id,

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +67,20 @@ impl MtaStsCache {
         Ok(policy.mode)
     }
 
+    pub fn enforce_mx(&self, domain: &str) -> Result<Option<Vec<String>>, String> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let Some(policy) = self.policy(domain)? else {
+            return Ok(None);
+        };
+        if policy.mode == MtaStsMode::Enforce {
+            Ok(Some(policy.mx))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn policy(&self, domain: &str) -> Result<Option<Policy>, String> {
         let now = now_secs();
         if let Some(policy) = self.policies.read().get(domain) {
@@ -83,9 +98,15 @@ impl MtaStsCache {
         }
         let policy = fetch_policy(domain)?;
         if let Some(policy) = &policy {
-            self.policies
-                .write()
-                .insert(domain.to_string(), policy.clone());
+            let mut cached = self.policies.write();
+            if cached.len() >= 2048 {
+                cached.retain(|_, entry| entry.expires_at > now);
+                if cached.len() >= 2048 {
+                    cached.clear();
+                }
+            }
+            cached.insert(domain.to_string(), policy.clone());
+            drop(cached);
             self.store_disk(domain, policy);
         }
         Ok(policy)
@@ -136,7 +157,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn matches_mx(patterns: &[String], host: &str) -> bool {
+pub(crate) fn matches_mx(patterns: &[String], host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     patterns.iter().any(|pattern| {
         let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
@@ -154,6 +175,57 @@ fn matches_mx(patterns: &[String], host: &str) -> bool {
 
 const MAX_STS_BODY: usize = 64 * 1024;
 const MAX_STS_MAX_AGE: u64 = 24 * 3600;
+const MAX_STS_MX: usize = 100;
+
+pub(crate) fn blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => blocked_ipv4(ip),
+        IpAddr::V6(ip) => blocked_ipv6(ip),
+    }
+}
+
+fn blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && (18..20).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+}
+
+fn blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return blocked_ipv4(mapped);
+    }
+    if let Some(mapped) = ip.to_ipv4() {
+        return blocked_ipv4(mapped);
+    }
+    let segments = ip.segments();
+    let first = segments[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfec0
+        || first == 0
+        || (first == 0x2001 && segments[1] == 0x0db8)
+        || (first == 0x2001 && segments[1] == 0x0000)
+        || (first == 0x2001 && segments[1] == 0x0002)
+        || first == 0x2002
+        || first == 0x0064 && segments[1] == 0xff9b
+        || first == 0x0100 && segments[1] == 0
+        || first == 0x2001 && (segments[1] & 0xfff0) == 0x0010
+}
 
 fn sts_txt_id(records: &[String]) -> Result<Option<String>, String> {
     for value in records {
@@ -190,13 +262,26 @@ fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
     let Some(_id) = sts_txt_id(&txt)? else {
         return Ok(None);
     };
+    let host = format!("mta-sts.{domain}");
+    let addresses = (host.as_str(), 443u16)
+        .to_socket_addrs()
+        .map_err(|error| format!("MTA-STS DNS lookup failed: {error}"))?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err("MTA-STS host has no addresses".to_string());
+    }
+    if addresses.iter().any(|address| blocked_ip(address.ip())) {
+        return Err("MTA-STS host resolves to a blocked address".to_string());
+    }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| error.to_string())?;
     let mut response = client
-        .get(format!("https://mta-sts.{domain}/.well-known/mta-sts.txt"))
+        .get(format!("https://{host}/.well-known/mta-sts.txt"))
         .send()
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
@@ -215,19 +300,32 @@ fn fetch_policy(domain: &str) -> Result<Option<Policy>, String> {
     let mut mode = MtaStsMode::None;
     let mut mx = Vec::new();
     let mut max_age = 3600u64;
+    let mut version = false;
     for line in body.lines() {
         let line = line.trim();
-        if let Some(value) = line.strip_prefix("mode:") {
+        if let Some(value) = line.strip_prefix("version:") {
+            version = value.trim().eq_ignore_ascii_case("STSv1");
+        } else if let Some(value) = line.strip_prefix("mode:") {
             mode = match value.trim() {
                 "enforce" => MtaStsMode::Enforce,
                 "testing" => MtaStsMode::Testing,
                 _ => MtaStsMode::None,
             };
         } else if let Some(value) = line.strip_prefix("mx:") {
-            mx.push(value.trim().trim_end_matches('.').to_ascii_lowercase());
+            let host = value.trim().trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty() || host.len() > 255 || mx.len() >= MAX_STS_MX {
+                return Err("MTA-STS policy mx list is invalid".to_string());
+            }
+            mx.push(host);
         } else if let Some(value) = line.strip_prefix("max_age:") {
             max_age = value.trim().parse().unwrap_or(3600).max(60);
         }
+    }
+    if !version {
+        return Err("MTA-STS policy is missing version: STSv1".to_string());
+    }
+    if mode == MtaStsMode::Enforce && mx.is_empty() {
+        return Err("MTA-STS enforce policy has no mx hosts".to_string());
     }
     Ok(Some(Policy {
         mode,
@@ -268,9 +366,16 @@ pub enum DaneLookup {
     NxDomain,
 }
 
+pub(crate) fn dane_owner_name(host: &str) -> String {
+    let host = host.trim_end_matches('.');
+    format!("_25._tcp.{host}")
+}
+
 pub fn lookup_dane(host: &str) -> Result<DaneLookup, String> {
+    let host = host.trim_end_matches('.');
+    let owner = dane_owner_name(host);
     let resolver = crate::runtime::resolver();
-    let lookup = match crate::runtime::shared().block_on(resolver.lookup(host, RecordType::TLSA)) {
+    let lookup = match crate::runtime::shared().block_on(resolver.lookup(owner, RecordType::TLSA)) {
         Ok(lookup) => lookup,
         Err(error) if error.is_nx_domain() => return Ok(DaneLookup::NxDomain),
         Err(error) if error.is_no_records_found() => return Ok(DaneLookup::NoRecords),
@@ -364,9 +469,15 @@ pub fn tls_rpt_policy(domain: &str) -> Option<String> {
         if !value.contains("v=TLSRPTv1") {
             return None;
         }
-        value
-            .split(';')
-            .find_map(|part| part.trim().strip_prefix("rua=").map(str::to_string))
+        value.split(';').find_map(|part| {
+            part.trim().strip_prefix("rua=").map(|value| {
+                value
+                    .trim()
+                    .strip_prefix("mailto:")
+                    .unwrap_or(value.trim())
+                    .to_string()
+            })
+        })
     })
 }
 

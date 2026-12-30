@@ -201,11 +201,9 @@ fn split_verb(line: &str) -> (&str, &str) {
 }
 
 fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    if value.len() < prefix.len() {
-        return None;
-    }
-    if value[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&value[prefix.len()..])
+    let head = value.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        value.get(prefix.len()..)
     } else {
         None
     }
@@ -341,6 +339,12 @@ mod tests {
     #[test]
     fn rejects_broken_mail() {
         assert!(parse_command(b"MAIL alice@example.com").is_err());
+    }
+
+    #[test]
+    fn non_ascii_prefix_does_not_panic() {
+        assert!(parse_command("MAIL ююю".as_bytes()).is_err());
+        assert!(parse_command("RCPT ююю".as_bytes()).is_err());
     }
 
     #[test]

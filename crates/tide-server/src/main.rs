@@ -53,6 +53,10 @@ fn main() {
             }
         }
     }
+    if let Err(error) = config.validate() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     if config.server.dane {
         eprintln!(
             "warning: DANE включён, но DNSSEC-валидация не выполняется; TLSA-записи доверяются как есть"

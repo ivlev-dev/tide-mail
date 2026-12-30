@@ -240,6 +240,10 @@ impl Reports {
         }
     }
 
+    pub fn dmarc_enabled(&self) -> bool {
+        self.dmarc_enabled
+    }
+
     pub fn flush(&self, outbound: &OutboundQueue) -> usize {
         let mut sent = 0;
         sent += self.flush_dmarc(outbound);
@@ -499,6 +503,7 @@ pub fn valid_report_address(address: &str) -> bool {
 pub fn dmarc_failure_message(
     info: &DmarcInfo,
     hostname: &str,
+    recipient: &str,
     source_ip: &str,
     mail_from: &str,
     raw: &[u8],
@@ -517,8 +522,8 @@ pub fn dmarc_failure_message(
              Auto-Submitted: auto-generated\r\n\
              MIME-Version: 1.0\r\n\
              Content-Type: multipart/report; report-type=feedback-report; boundary=\"{boundary}\"\r\n\r\n",
-            info.ruf.join(", "),
-            escape(&info.domain)
+            sanitize_header_value(recipient),
+            sanitize_header_value(&escape(&info.domain))
         )
         .as_bytes(),
     );
@@ -526,7 +531,7 @@ pub fn dmarc_failure_message(
         format!(
             "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
              This is a DMARC failure report for a message claiming to be from {}.\n",
-            escape(&info.header_from)
+            sanitize_header_value(&escape(&info.header_from))
         )
         .as_bytes(),
     );
@@ -538,15 +543,17 @@ pub fn dmarc_failure_message(
             "Feedback-Type: auth-failure\r\n\
              User-Agent: Tide Mail\r\n\
              Version: 1\r\n\
-             Original-Mail-From: {mail_from}\r\n\
+             Original-Mail-From: {}\r\n\
              Arrival-Date: {date}\r\n\
-             Source-IP: {source_ip}\r\n\
+             Source-IP: {}\r\n\
              Reported-Domain: {}\r\n\
              Authentication-Results: dkim={}; spf={}; dmarc={}\r\n",
-            escape(&info.domain),
-            info.dkim,
-            info.spf,
-            info.disposition
+            sanitize_header_value(mail_from),
+            sanitize_header_value(source_ip),
+            sanitize_header_value(&escape(&info.domain)),
+            sanitize_header_value(&info.dkim),
+            sanitize_header_value(&info.spf),
+            sanitize_header_value(&info.disposition)
         )
         .as_bytes(),
     );
@@ -588,9 +595,21 @@ fn append_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 }
 
 fn append_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
     file.write_all(data)?;
     file.flush()
+}
+
+fn sanitize_header_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control() && *ch != '\r' && *ch != '\n')
+        .collect()
 }
 
 fn build_report_message(
@@ -605,15 +624,20 @@ fn build_report_message(
     let mut out = Vec::new();
     out.extend_from_slice(
         format!(
-            "From: Mail Reports <postmaster@{hostname}>\r\n\
-             To: <{recipient}>\r\n\
-             Subject: {subject}\r\n\
+            "From: Mail Reports <postmaster@{}>\r\n\
+             To: <{}>\r\n\
+             Subject: {}\r\n\
              Date: {date}\r\n\
-             Message-ID: <{report_id}@tide>\r\n\
+             Message-ID: <{}@tide>\r\n\
              Auto-Submitted: auto-generated\r\n\
              MIME-Version: 1.0\r\n\
-             Content-Type: {content_type}\r\n\
-             Content-Transfer-Encoding: 8bit\r\n\r\n"
+             Content-Type: {}\r\n\
+             Content-Transfer-Encoding: 8bit\r\n\r\n",
+            sanitize_header_value(hostname),
+            sanitize_header_value(recipient),
+            sanitize_header_value(subject),
+            sanitize_header_value(report_id),
+            sanitize_header_value(content_type)
         )
         .as_bytes(),
     );

@@ -111,6 +111,8 @@ pub struct ServerSettings {
     pub fencing_path: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub metrics_enabled: bool,
+    #[serde(default = "default_true")]
+    pub metrics_require_auth: bool,
 }
 
 fn default_true() -> bool {
@@ -206,6 +208,7 @@ impl Default for ServerSettings {
             audit_log_path: None,
             fencing_path: None,
             metrics_enabled: true,
+            metrics_require_auth: true,
         }
     }
 }
@@ -511,10 +514,11 @@ impl Config {
                 "token_ttl_hours must be 1..=8760".into(),
             ));
         }
-        if self.server.admin_token.as_deref() == Some("") {
-            return Err(ConfigError::Invalid(
-                "admin_token must not be empty when set".into(),
-            ));
+        if let Some(token) = self.server.admin_token.as_deref() {
+            validate_admin_token(token, "admin_token")?;
+        }
+        if let Some(token) = self.replica.admin_token.as_deref() {
+            validate_admin_token(token, "replica.admin_token")?;
         }
         if self
             .server
@@ -665,6 +669,28 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_admin_token(token: &str, name: &str) -> Result<(), ConfigError> {
+    if token.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must not be empty when set"
+        )));
+    }
+    if token.len() < 8 {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must be at least 8 bytes"
+        )));
+    }
+    if token
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_address(address: &str, name: &str) -> Result<(), ConfigError> {
@@ -831,12 +857,22 @@ password = "secret"
     }
 
     #[test]
-    fn rejects_empty_admin_token() {
+    fn rejects_empty_or_short_admin_token() {
         let text = minimal().replace(
             "outbound_enabled = false",
             "outbound_enabled = false\nadmin_token = \"\"",
         );
         assert!(config(&text).is_err());
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nadmin_token = \"admin\"",
+        );
+        assert!(config(&text).is_err());
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nadmin_token = \"long-admin-token\"",
+        );
+        assert!(config(&text).is_ok());
     }
 
     #[test]

@@ -346,7 +346,7 @@ fn is_permanent_reply(code: u16) -> bool {
 
 fn policy_type_for(dane: bool, mta_sts: MtaStsMode) -> &'static str {
     if dane {
-        return "dane";
+        return "tlsa";
     }
     match mta_sts {
         MtaStsMode::Enforce => "sts",
@@ -774,11 +774,25 @@ fn deliver_once(
         .rsplit_once('@')
         .map(|(_, domain)| domain)
         .ok_or_else(|| DeliverFailure::new("", "", "recipient has no domain"))?;
-    let hosts = resolve_mx(domain).map_err(|error| DeliverFailure::new(domain, "", error))?;
+    let mut hosts = resolve_mx(domain).map_err(|error| DeliverFailure::new(domain, "", error))?;
     let mta_sts = policy.policy_mode(domain, &hosts, tls).map_err(|error| {
         DeliverFailure::new(domain, "", format!("MTA-STS policy error: {error}"))
             .with_policy_type("sts")
     })?;
+    if let Some(authorized) = policy.enforce_mx(domain).map_err(|error| {
+        DeliverFailure::new(domain, "", format!("MTA-STS policy error: {error}"))
+            .with_policy_type("sts")
+    })? {
+        hosts.retain(|host| crate::tls_policy::matches_mx(&authorized, host));
+        if hosts.is_empty() {
+            return Err(DeliverFailure::new(
+                domain,
+                "",
+                "MTA-STS enforce policy has no authorized MX hosts",
+            )
+            .with_policy_type("sts"));
+        }
+    }
     let require_tls = mta_sts == MtaStsMode::Enforce || job.require_tls;
     if job.require_tls && !tls {
         return Err(DeliverFailure::new(
@@ -834,7 +848,28 @@ fn deliver_host(
     let mut connected = None;
     let addresses = (host, 25u16)
         .to_socket_addrs()
-        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?;
+        .map_err(|error| DeliverFailure::new(host, &local_ip, error.to_string()))?
+        .take(32)
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err(DeliverFailure::new(
+            host,
+            &local_ip,
+            format!("host {host} has no addresses"),
+        ));
+    }
+    if addresses
+        .iter()
+        .any(|address| crate::tls_policy::blocked_ip(address.ip()))
+    {
+        let mut failure = DeliverFailure::new(
+            host,
+            &local_ip,
+            format!("host {host} resolves to a blocked address"),
+        );
+        failure.permanent = true;
+        return Err(failure);
+    }
     for address in addresses {
         match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
             Ok(stream) => {
@@ -884,7 +919,7 @@ fn deliver_host(
                     &local_ip,
                     format!("DANE lookup failed: host {host} does not exist"),
                 )
-                .with_policy_type("dane"));
+                .with_policy_type("tlsa"));
             }
             Err(error) => {
                 return Err(DeliverFailure::new(
@@ -892,7 +927,7 @@ fn deliver_host(
                     &local_ip,
                     format!("DANE lookup failed: {error}"),
                 )
-                .with_policy_type("dane"));
+                .with_policy_type("tlsa"));
             }
         }
     } else {
@@ -1250,6 +1285,13 @@ fn send_with_client<S: std::io::Read + std::io::Write>(
 }
 
 fn resolve_mx(domain: &str) -> Result<Vec<String>, String> {
+    resolve_mx_inner(domain).map(|mut hosts| {
+        hosts.truncate(20);
+        hosts
+    })
+}
+
+fn resolve_mx_inner(domain: &str) -> Result<Vec<String>, String> {
     let resolver = crate::runtime::resolver();
     let lookup = match crate::runtime::shared().block_on(resolver.mx_lookup(domain)) {
         Ok(lookup) => lookup,
@@ -1303,7 +1345,12 @@ fn tls_stream(
     let server_name = ServerName::try_from(host.to_string()).map_err(|error| error.to_string())?;
     let connection =
         ClientConnection::new(Arc::new(config), server_name).map_err(|error| error.to_string())?;
-    Ok(StreamOwned::new(connection, stream))
+    let mut stream_owned = StreamOwned::new(connection, stream);
+    stream_owned
+        .conn
+        .complete_io(&mut stream_owned.sock)
+        .map_err(|error| error.to_string())?;
+    Ok(stream_owned)
 }
 
 #[cfg(test)]
@@ -1406,7 +1453,7 @@ mod tests {
 
     #[test]
     fn maps_tls_rpt_policy_types() {
-        assert_eq!(policy_type_for(true, MtaStsMode::Enforce), "dane");
+        assert_eq!(policy_type_for(true, MtaStsMode::Enforce), "tlsa");
         assert_eq!(policy_type_for(false, MtaStsMode::Enforce), "sts");
         assert_eq!(policy_type_for(false, MtaStsMode::Testing), "sts-testing");
         assert_eq!(policy_type_for(false, MtaStsMode::None), "smtp-tls");

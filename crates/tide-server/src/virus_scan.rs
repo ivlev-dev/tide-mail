@@ -123,25 +123,26 @@ fn scan_command(command: &str, raw: &[u8]) -> ScanOutcome {
         Ok(child) => child,
         Err(error) => return ScanOutcome::Unavailable(error.to_string()),
     };
-    let input_error = match child.stdin.take() {
-        Some(mut stdin) => match stdin.write_all(raw) {
-            Ok(()) => None,
-            Err(error) => Some(error.to_string()),
-        },
-        None => None,
-    };
+    let input = child.stdin.take().map(|mut stdin| {
+        let data = raw.to_vec();
+        std::thread::spawn(move || stdin.write_all(&data).map_err(|error| error.to_string()))
+    });
     let output = match wait_with_timeout(child, COMMAND_TIMEOUT) {
         Ok(output) => output,
         Err(error) => return ScanOutcome::Unavailable(error),
     };
+    let input_error = input
+        .and_then(|handle| handle.join().ok())
+        .and_then(Result::err);
     let text = String::from_utf8_lossy(&output.stdout);
     if text.contains("FOUND") {
         return ScanOutcome::Infected(text.trim().to_string());
     }
+    if let Some(error) = input_error {
+        return ScanOutcome::Unavailable(error);
+    }
     if output.status.success() {
         ScanOutcome::Clean
-    } else if let Some(error) = input_error {
-        ScanOutcome::Unavailable(error)
     } else {
         ScanOutcome::Unavailable(format!(
             "scanner exited with {}: {}",
@@ -175,10 +176,9 @@ pub(crate) fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<O
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
                     return Err("command timed out".into());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -209,19 +209,19 @@ mod tests {
 
     #[test]
     fn clean_command_reports_clean() {
-        let scanner = VirusScanner::new(settings(Some("true"), None));
+        let scanner = VirusScanner::new(settings(Some("cat"), None));
         assert_eq!(scanner.scan_checked(b"data"), ScanOutcome::Clean);
         assert!(scanner.scan(b"data").is_ok());
     }
 
     #[test]
     fn found_marker_reports_infected() {
-        let scanner = VirusScanner::new(settings(Some("echo FOUND"), None));
+        let scanner = VirusScanner::new(settings(Some("cat"), None));
         assert!(matches!(
-            scanner.scan_checked(b"data"),
+            scanner.scan_checked(b"FOUND"),
             ScanOutcome::Infected(_)
         ));
-        let error = scanner.scan(b"data").unwrap_err();
+        let error = scanner.scan(b"FOUND").unwrap_err();
         assert!(error.starts_with("infected:"));
     }
 

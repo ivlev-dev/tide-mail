@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -391,7 +391,7 @@ fn parse_imap_url(url: &str, burl: &BurlSettings) -> Result<ImapTarget, (u16, St
     }
     Ok(ImapTarget {
         host,
-        port: parsed.port().unwrap_or(burl.imap_port),
+        port: burl.imap_port,
         mailbox,
         uid,
         urlauth,
@@ -428,11 +428,16 @@ impl Write for ImapStream {
 struct ImapClient {
     stream: ImapStream,
     tag: u32,
+    max_literal: usize,
 }
 
 impl ImapClient {
-    fn new(stream: ImapStream) -> Self {
-        Self { stream, tag: 0 }
+    fn new(stream: ImapStream, max_literal: usize) -> Self {
+        Self {
+            stream,
+            tag: 0,
+            max_literal,
+        }
     }
 
     fn read_greeting(&mut self) -> Result<(), String> {
@@ -460,6 +465,9 @@ impl ImapClient {
             let text = String::from_utf8_lossy(&line).to_string();
             out.extend_from_slice(&line);
             if let Some(size) = imap_literal_size(&text) {
+                if size > self.max_literal || out.len().saturating_add(size) > self.max_literal {
+                    return Err("IMAP literal is too large".to_string());
+                }
                 let mut body = vec![0u8; size];
                 self.stream
                     .read_exact(&mut body)
@@ -562,8 +570,32 @@ fn extract_urlfetch_body(response: &[u8]) -> Option<Vec<u8>> {
 
 fn fetch_imap(url: &str, limit: usize, burl: &BurlSettings) -> Result<Vec<u8>, (u16, String)> {
     let target = parse_imap_url(url, burl)?;
-    let socket = std::net::TcpStream::connect((target.host.as_str(), target.port))
-        .map_err(|error| (451, format!("4.4.1 IMAP connect failed: {error}")))?;
+    let addresses = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|error| (451, format!("4.4.1 IMAP resolve failed: {error}")))?
+        .take(16)
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err((451, "4.4.1 IMAP host has no addresses".to_string()));
+    }
+    if addresses
+        .iter()
+        .any(|address| blocked_ip(address.ip()))
+    {
+        return Err((451, "4.4.1 IMAP host resolves to a blocked address".to_string()));
+    }
+    let mut socket = None;
+    let mut last_error = String::new();
+    for address in addresses {
+        match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(10)) {
+            Ok(stream) => {
+                socket = Some(stream);
+                break;
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    let socket = socket.ok_or_else(|| (451, format!("4.4.1 IMAP connect failed: {last_error}")))?;
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .map_err(|error| (451, error.to_string()))?;
@@ -620,7 +652,7 @@ fn fetch_imap(url: &str, limit: usize, burl: &BurlSettings) -> Result<Vec<u8>, (
     } else {
         ImapStream::Tls(imap_tls(socket, &target.host)?)
     };
-    let mut client = ImapClient::new(stream);
+    let mut client = ImapClient::new(stream, limit);
     if !burl.imap_starttls {
         client.read_greeting().map_err(|error| (451, error))?;
     }
@@ -745,37 +777,7 @@ fn fetch_burl(url: &str, limit: usize, burl: &BurlSettings) -> Result<Vec<u8>, (
 }
 
 fn blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => blocked_ipv4(ip),
-        IpAddr::V6(ip) => blocked_ipv6(ip),
-    }
-}
-
-fn blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || octets[0] == 0
-        || (octets[0] == 100 && (64..128).contains(&octets[1]))
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && (18..20).contains(&octets[1]))
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-}
-
-fn blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return blocked_ipv4(mapped);
-    }
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
+    crate::tls_policy::blocked_ip(ip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -835,6 +837,17 @@ async fn deliver(
                     "5.7.1 Envelope sender does not match authenticated user",
                 );
             }
+            let from_header = mail_auth::AuthenticatedMessage::parse(&data)
+                .map(|message| message.first_from_address().to_string());
+            if !from_header
+                .as_deref()
+                .is_some_and(|address| address.eq_ignore_ascii_case(authenticated))
+            {
+                return tide_smtp::Reply::new(
+                    550,
+                    "5.7.1 From header does not match authenticated user",
+                );
+            }
         }
     }
     let mut spf_fail = false;
@@ -868,16 +881,35 @@ async fn deliver(
                         .dmarc
                         .as_ref()
                         .is_some_and(|info| info.disposition == "quarantine");
-                    if app.config.email_auth.reject_spf_fail && verification.spf_fail {
-                        return tide_smtp::Reply::new(550, "5.7.23 SPF policy rejection");
+                    if app.config.email_auth.reject_spf_fail {
+                        if verification.spf_temp_error {
+                            return tide_smtp::Reply::new(451, "4.7.23 SPF temporary failure");
+                        }
+                        if verification.spf_fail || verification.spf_perm_error {
+                            return tide_smtp::Reply::new(550, "5.7.23 SPF policy rejection");
+                        }
                     }
-                    if app.config.email_auth.reject_dmarc_fail && verification.dmarc_fail {
-                        return tide_smtp::Reply::new(550, "5.7.1 DMARC policy rejection");
+                    if app.config.email_auth.reject_dmarc_fail {
+                        if verification.dmarc_temp_error {
+                            return tide_smtp::Reply::new(451, "4.7.1 DMARC temporary failure");
+                        }
+                        if verification.dmarc_fail || verification.dmarc_perm_error {
+                            return tide_smtp::Reply::new(550, "5.7.1 DMARC policy rejection");
+                        }
                     }
                     if let (Some(info), Some(reports)) =
                         (verification.dmarc.clone(), app.reports.as_ref())
                     {
-                        reports.record_dmarc(
+                        let details = crate::reporting::DmarcPolicyDetails {
+                            envelope_from: info.envelope_from.clone(),
+                            dkim_domain: info.dkim_domain.clone(),
+                            spf_domain: info.spf_domain.clone(),
+                            sp: info.sp.clone(),
+                            np: info.np.clone(),
+                            t: info.t.clone(),
+                            fo: info.fo.clone(),
+                        };
+                        reports.record_dmarc_details(
                             &info.domain,
                             &info.rua,
                             &peer.to_string(),
@@ -890,24 +922,29 @@ async fn deliver(
                             &info.aspf,
                             info.pct,
                             info.sampled_out,
+                            &details,
                         );
-                        if info.disposition != "none" && !info.ruf.is_empty() {
+                        if reports.dmarc_enabled()
+                            && info.disposition != "none"
+                            && !info.ruf.is_empty()
+                        {
                             if let Some(outbound) = app.outbound.as_ref() {
-                                let raw = crate::reporting::dmarc_failure_message(
-                                    &info,
-                                    &app.config.server.hostname,
-                                    &peer.to_string(),
-                                    &envelope.from,
-                                    &data,
-                                );
                                 for destination in &info.ruf {
                                     if !crate::reporting::valid_report_address(destination) {
                                         continue;
                                     }
+                                    let raw = crate::reporting::dmarc_failure_message(
+                                        &info,
+                                        &app.config.server.hostname,
+                                        destination,
+                                        &peer.to_string(),
+                                        &envelope.from,
+                                        &data,
+                                    );
                                     let mut job = crate::outbound::OutboundQueue::job(
                                         "",
                                         destination.clone(),
-                                        raw.clone(),
+                                        raw,
                                     );
                                     job.message_id = format!("dmarc-failure-{}", peer);
                                     let _ = outbound.enqueue(job);
@@ -1068,10 +1105,10 @@ async fn deliver(
         if let Err(error) = app.db.ensure_default_folders(&recipient).await {
             eprintln!("folders: {error}");
         }
-        let mailbox = if spam {
-            "Junk"
-        } else if async_quarantine {
+        let mailbox = if async_quarantine {
             app.config.antivirus.quarantine_folder.as_str()
+        } else if spam {
+            "Junk"
         } else {
             "INBOX"
         };
@@ -1108,12 +1145,21 @@ async fn deliver(
             return tide_smtp::Reply::new(451, "4.3.0 Temporary storage failure");
         }
         if async_quarantine {
-            if let Some(queue) = app.scan_queue.as_ref() {
-                if spam {
-                    queue.enqueue(id, recipient.clone(), false);
-                } else {
-                    queue.enqueue_from(id, recipient.clone(), "INBOX");
-                }
+            let queued = if let Some(queue) = app.scan_queue.as_ref() {
+                queue.enqueue_from(
+                    id.clone(),
+                    recipient.clone(),
+                    if spam { "Junk" } else { "INBOX" },
+                )
+            } else {
+                true
+            };
+            if !queued {
+                let _ = app.db.delete_message(&id).await;
+                return tide_smtp::Reply::new(
+                    451,
+                    "4.3.0 Antivirus scan queue is temporarily unavailable",
+                );
             }
         }
     }

@@ -54,7 +54,7 @@ pub struct BufferedConn {
     read_buf: Vec<u8>,
     eof: bool,
     keep_alive: bool,
-    cors_origin: String,
+    cors_origin: Option<String>,
 }
 
 impl BufferedConn {
@@ -66,20 +66,28 @@ impl BufferedConn {
             read_buf: vec![0u8; 16 * 1024],
             eof: false,
             keep_alive: false,
-            cors_origin: "*".to_string(),
+            cors_origin: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let mut conn = Self::new(Conn::Empty);
+        conn.buffer = bytes.to_vec();
+        conn.eof = true;
+        conn
     }
 
     pub fn set_keep_alive(&mut self, keep_alive: bool) {
         self.keep_alive = keep_alive;
     }
 
-    pub fn set_cors_origin(&mut self, origin: String) {
+    pub fn set_cors_origin(&mut self, origin: Option<String>) {
         self.cors_origin = origin;
     }
 
-    pub fn cors_origin(&self) -> &str {
-        &self.cors_origin
+    pub fn cors_origin(&self) -> Option<&str> {
+        self.cors_origin.as_deref()
     }
 
     pub fn keep_alive(&self) -> bool {
