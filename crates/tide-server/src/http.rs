@@ -24,8 +24,9 @@ use crate::auth::{
     MAX_PASSWORD_LEN, MAX_REFRESH_TOKEN_LEN,
 };
 use crate::convert::{doc_meta_to_proto, message_to_body, message_to_meta};
-use crate::net::{BufferedConn, Conn};
+use crate::net::{BufferedConn, Conn, accept_tls};
 use crate::replication::ReadRequest;
+use crate::shutdown;
 
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_HEADERS: usize = 64 * 1024;
@@ -41,23 +42,41 @@ const MAX_ID_LEN: usize = 256;
 const MAX_MAILBOX_LEN: usize = 255;
 const MAX_REPLICA_READ: u64 = 16 * 1024 * 1024;
 const MAX_REPLICA_UUID_LEN: usize = 128;
+const MAX_RECIPIENTS: usize = 100;
+const MAX_SEARCH_QUERY: usize = 1024;
+const MAX_SEARCH_FIELD: usize = 4096;
+const MAX_EMBEDDING: usize = 8192;
+const READY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn serve_http(app: Arc<App>, listener: TcpListener, use_tls: bool) {
     loop {
-        match listener.accept().await {
+        if shutdown::is_shutdown_requested() {
+            return;
+        }
+        let accepted =
+            match monoio::time::timeout(Duration::from_millis(250), listener.accept()).await {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+        match accepted {
             Ok((stream, peer)) => {
                 let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
                 monoio::spawn(async move {
                     let conn = if use_tls {
                         match app.tls.as_ref() {
-                            Some(acceptor) => match acceptor.accept(stream).await {
-                                Ok(stream) => Conn::Tls(Box::new(stream)),
-                                Err(error) => {
-                                    eprintln!("http tls {peer}: {error}");
-                                    return;
+                            Some(acceptor) => {
+                                let timeout = crate::tls::handshake_timeout(
+                                    app.config.server.tls_handshake_timeout_secs,
+                                );
+                                match accept_tls(acceptor, stream, timeout).await {
+                                    Ok(stream) => Conn::Tls(Box::new(stream)),
+                                    Err(error) => {
+                                        eprintln!("http tls {peer}: {error}");
+                                        return;
+                                    }
                                 }
-                            },
+                            }
                             None => return,
                         }
                     } else {
@@ -498,13 +517,21 @@ async fn route(
         .map_err(|error| ApiError::internal(error.to_string()));
     }
 
-    if request.method == "GET" && matches!(request.path.as_str(), "/health" | "/ready") {
+    if request.method == "GET" && request.path == "/health" {
         let body = format!(
             "{{\"status\":\"ok\",\"messages\":{},\"accounts\":{}}}",
             app.db.index_size(),
             app.registry.accounts().len()
         );
         return send_response(conn, 200, "application/json", body.as_bytes())
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()));
+    }
+
+    if request.method == "GET" && request.path == "/ready" {
+        let result = ready_check(app).await;
+        let (status, body) = readiness_response(result, app);
+        return send_response(conn, status, "application/json", body.as_bytes())
             .await
             .map_err(|error| ApiError::internal(error.to_string()));
     }
@@ -1102,12 +1129,18 @@ async fn route(
             if request.unread_only {
                 query = query.flags_excluded(tide_core::flags::SEEN);
             }
-            let (hits, total) = app.db.search_page(&query);
-            let messages = hits
-                .iter()
-                .filter_map(|hit| app.db.get_message_meta(&hit.id))
-                .map(|meta| doc_meta_to_proto(&meta))
-                .collect::<Vec<_>>();
+            let db = app.db.clone();
+            let (messages, total) = monoio::spawn_blocking(move || {
+                let (hits, total) = db.search_page(&query);
+                let messages = hits
+                    .iter()
+                    .filter_map(|hit| db.get_message_meta(&hit.id))
+                    .map(|meta| doc_meta_to_proto(&meta))
+                    .collect::<Vec<_>>();
+                (messages, total)
+            })
+            .await
+            .map_err(|_| ApiError::internal("search task canceled"))?;
             send_proto(
                 conn,
                 200,
@@ -1139,12 +1172,18 @@ async fn route(
                 validate_folder(mailbox)?;
                 query = query.mailbox(mailbox.clone());
             }
-            let (hits, total) = app.db.search_page(&query);
-            let messages = hits
-                .iter()
-                .filter_map(|hit| app.db.get_message_meta(&hit.id))
-                .map(|meta| doc_meta_to_proto(&meta))
-                .collect::<Vec<_>>();
+            let db = app.db.clone();
+            let (messages, total) = monoio::spawn_blocking(move || {
+                let (hits, total) = db.search_page(&query);
+                let messages = hits
+                    .iter()
+                    .filter_map(|hit| db.get_message_meta(&hit.id))
+                    .map(|meta| doc_meta_to_proto(&meta))
+                    .collect::<Vec<_>>();
+                (messages, total)
+            })
+            .await
+            .map_err(|_| ApiError::internal("search task canceled"))?;
             send_proto(
                 conn,
                 200,
@@ -1192,6 +1231,7 @@ async fn route(
             let request = SearchRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
             ensure_account(&account, &request.account_id)?;
+            validate_search_request(&request)?;
             app.db
                 .wait_applied()
                 .await
@@ -1217,17 +1257,23 @@ async fn route(
                 validate_folder(&mailbox)?;
                 query = query.mailbox(mailbox);
             }
-            let (hits, total) = app.db.search_page(&query);
-            let mut proto_hits = Vec::new();
-            for hit in &hits {
-                if let Some(meta) = app.db.get_message_meta(&hit.id) {
-                    proto_hits.push(ProtoSearchHit {
-                        message: doc_meta_to_proto(&meta),
-                        score: hit.score,
-                        snippet: hit.snippet.clone(),
-                    });
+            let db = app.db.clone();
+            let (proto_hits, total) = monoio::spawn_blocking(move || {
+                let (hits, total) = db.search_page(&query);
+                let mut proto_hits = Vec::new();
+                for hit in &hits {
+                    if let Some(meta) = db.get_message_meta(&hit.id) {
+                        proto_hits.push(ProtoSearchHit {
+                            message: doc_meta_to_proto(&meta),
+                            score: hit.score,
+                            snippet: hit.snippet.clone(),
+                        });
+                    }
                 }
-            }
+                (proto_hits, total)
+            })
+            .await
+            .map_err(|_| ApiError::internal("search task canceled"))?;
             send_proto(
                 conn,
                 200,
@@ -1245,6 +1291,7 @@ async fn route(
             let request = SimilarRequest::decode(&request.body)
                 .map_err(|error| ApiError::bad_request(error.to_string()))?;
             ensure_account(&account, &request.account_id)?;
+            validate_embedding(&request.embedding)?;
             app.db
                 .wait_applied()
                 .await
@@ -1259,17 +1306,23 @@ async fn route(
                 validate_folder(&mailbox)?;
                 query = query.mailbox(mailbox);
             }
-            let (hits, total) = app.db.search_page(&query);
-            let mut proto_hits = Vec::new();
-            for hit in &hits {
-                if let Some(meta) = app.db.get_message_meta(&hit.id) {
-                    proto_hits.push(ProtoSearchHit {
-                        message: doc_meta_to_proto(&meta),
-                        score: hit.score,
-                        snippet: hit.snippet.clone(),
-                    });
+            let db = app.db.clone();
+            let (proto_hits, total) = monoio::spawn_blocking(move || {
+                let (hits, total) = db.search_page(&query);
+                let mut proto_hits = Vec::new();
+                for hit in &hits {
+                    if let Some(meta) = db.get_message_meta(&hit.id) {
+                        proto_hits.push(ProtoSearchHit {
+                            message: doc_meta_to_proto(&meta),
+                            score: hit.score,
+                            snippet: hit.snippet.clone(),
+                        });
+                    }
                 }
-            }
+                (proto_hits, total)
+            })
+            .await
+            .map_err(|_| ApiError::internal("search task canceled"))?;
             send_proto(
                 conn,
                 200,
@@ -1292,9 +1345,7 @@ async fn route(
             if meta.account_id != account.id {
                 return Err(ApiError::forbidden("message belongs to another account"));
             }
-            if request.embedding.is_empty() || request.embedding.len() > 8192 {
-                return Err(ApiError::bad_request("invalid embedding size"));
-            }
+            validate_embedding(&request.embedding)?;
             app.db
                 .set_embedding(&request.message_id, request.embedding)
                 .await?;
@@ -1493,18 +1544,35 @@ async fn send_raw(
         let bytes = raw.clone();
         let handle = monoio::spawn_blocking(move || scanner.scan_checked(&bytes));
         match handle.await {
-            Ok(crate::virus_scan::ScanOutcome::Clean) => {}
+            Ok(crate::virus_scan::ScanOutcome::Clean) => {
+                app.metrics.record_av("clean");
+            }
             Ok(crate::virus_scan::ScanOutcome::Infected(error)) => {
+                app.metrics.record_av("infected");
                 return Err(ApiError::bad_request(format!(
                     "antivirus rejected message: {error}"
                 )));
             }
             Ok(crate::virus_scan::ScanOutcome::Unavailable(error)) => {
+                app.metrics.record_av("unavailable");
                 return Err(ApiError::unavailable(format!(
                     "antivirus is unavailable: {error}"
                 )));
             }
             Err(_) => return Err(ApiError::internal("antivirus task cancelled")),
+        }
+    }
+    let external = envelope_to
+        .iter()
+        .filter(|recipient| app.registry.account(recipient).is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    if !external.is_empty() {
+        let Some(outbound) = app.outbound.as_ref() else {
+            return Err(ApiError::bad_request("outbound delivery is disabled"));
+        };
+        if !outbound.has_capacity(external.len()) {
+            return Err(ApiError::unavailable("outbound queue is full"));
         }
     }
     let id = Uuid::new_v4().to_string();
@@ -1517,11 +1585,6 @@ async fn send_raw(
     .await?;
     app.db.append_message_with_blobs_fast(message).await?;
     let mut queued = false;
-    let external = envelope_to
-        .iter()
-        .filter(|recipient| app.registry.account(recipient).is_none())
-        .cloned()
-        .collect::<Vec<_>>();
     if !external.is_empty() {
         let Some(outbound) = app.outbound.as_ref() else {
             return Err(ApiError::bad_request("outbound delivery is disabled"));
@@ -1534,6 +1597,7 @@ async fn send_raw(
             );
             job.message_id = id.clone();
             if !outbound.enqueue(job) {
+                let _ = app.db.delete_message(&id).await;
                 return Err(ApiError::unavailable("outbound queue is full"));
             }
             queued = true;
@@ -1637,6 +1701,64 @@ fn validate_refresh_request(request: &RefreshRequest) -> Result<(), ApiError> {
         return Err(ApiError::bad_request("invalid refresh_token"));
     }
     Ok(())
+}
+
+fn validate_search_request(request: &SearchRequest) -> Result<(), ApiError> {
+    if request.query.len() > MAX_SEARCH_QUERY {
+        return Err(ApiError::bad_request("search query is too long"));
+    }
+    for (name, value) in [
+        ("subject", request.subject.as_deref()),
+        ("body", request.body.as_deref()),
+        ("from", request.from.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.len() > MAX_SEARCH_FIELD) {
+            return Err(ApiError::bad_request(format!("search {name} is too long")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_embedding(values: &[f32]) -> Result<(), ApiError> {
+    if values.is_empty() || values.len() > MAX_EMBEDDING {
+        return Err(ApiError::bad_request("invalid embedding size"));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(ApiError::bad_request("invalid embedding value"));
+    }
+    Ok(())
+}
+
+async fn ready_check(app: &App) -> Result<(), String> {
+    let stats = app.db.stats();
+    if stats.data_lanes == 0 {
+        return Err("storage has no data lanes".into());
+    }
+    match monoio::time::timeout(READY_TIMEOUT, app.db.wait_applied()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("storage apply barrier timed out".into()),
+    }
+}
+
+fn readiness_response(result: Result<(), String>, app: &App) -> (u16, String) {
+    readiness_json(result, app.db.index_size(), app.registry.accounts().len())
+}
+
+fn readiness_json(result: Result<(), String>, messages: usize, accounts: usize) -> (u16, String) {
+    match result {
+        Ok(()) => (
+            200,
+            format!("{{\"status\":\"ready\",\"messages\":{messages},\"accounts\":{accounts}}}"),
+        ),
+        Err(error) => (
+            503,
+            format!(
+                "{{\"status\":\"unavailable\",\"error\":{}}}",
+                serde_json::to_string(&error).unwrap_or_else(|_| "\"unavailable\"".into())
+            ),
+        ),
+    }
 }
 
 fn validate_folder(name: &str) -> Result<(), ApiError> {
@@ -1754,6 +1876,9 @@ fn validate_envelope(from: &str, to: &[String]) -> Result<(), ApiError> {
     }
     if to.is_empty() {
         return Err(ApiError::bad_request("no recipients"));
+    }
+    if to.len() > MAX_RECIPIENTS {
+        return Err(ApiError::bad_request("too many recipients"));
     }
     for recipient in to {
         tide_smtp::address::validate_address(recipient, true).map_err(|error| {
@@ -2150,6 +2275,65 @@ mod tests {
             length: 1,
         };
         assert_eq!(validate_replica_read(&bad_uuid).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn validates_search_and_embedding_limits() {
+        let valid = SearchRequest {
+            query: "hello".into(),
+            ..SearchRequest::default()
+        };
+        assert!(validate_search_request(&valid).is_ok());
+        let long_query = SearchRequest {
+            query: "q".repeat(MAX_SEARCH_QUERY + 1),
+            ..SearchRequest::default()
+        };
+        assert_eq!(
+            validate_search_request(&long_query).unwrap_err().status,
+            400
+        );
+        let long_subject = SearchRequest {
+            subject: Some("s".repeat(MAX_SEARCH_FIELD + 1)),
+            ..SearchRequest::default()
+        };
+        assert_eq!(
+            validate_search_request(&long_subject).unwrap_err().status,
+            400
+        );
+        let long_from = SearchRequest {
+            from: Some("f".repeat(MAX_SEARCH_FIELD + 1)),
+            ..SearchRequest::default()
+        };
+        assert_eq!(validate_search_request(&long_from).unwrap_err().status, 400);
+        assert!(validate_embedding(&[0.1, 0.2]).is_ok());
+        assert!(validate_embedding(&[]).is_err());
+        assert!(validate_embedding(&vec![0.0; MAX_EMBEDDING + 1]).is_err());
+        assert!(validate_embedding(&[f32::NAN]).is_err());
+        assert!(validate_embedding(&[f32::INFINITY]).is_err());
+    }
+
+    #[test]
+    fn validates_recipient_limit() {
+        let recipients = vec!["a@example.com".to_string(); MAX_RECIPIENTS];
+        assert!(validate_envelope("sender@example.com", &recipients).is_ok());
+        let mut too_many = recipients;
+        too_many.push("b@example.com".to_string());
+        assert_eq!(
+            validate_envelope("sender@example.com", &too_many)
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+
+    #[test]
+    fn readiness_response_maps_errors_to_503() {
+        let (status, body) = readiness_json(Ok(()), 2, 1);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"ready\""));
+        let (status, body) = readiness_json(Err("db down".into()), 2, 1);
+        assert_eq!(status, 503);
+        assert!(body.contains("unavailable"));
     }
 
     #[test]

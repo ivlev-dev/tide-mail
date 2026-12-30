@@ -21,6 +21,10 @@ pub fn is_auto_submitted(raw: &[u8]) -> bool {
     tide_core::auto_submitted(raw).is_some_and(|value| !value.eq_ignore_ascii_case("no"))
 }
 
+fn sanitize_field(value: &str) -> String {
+    value.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 #[allow(dead_code)]
 pub fn build_failure_dsn(job: &OutboundJob, hostname: &str, reason: &str) -> Vec<u8> {
     build_failure_dsn_with_status(job, hostname, reason, "5.0.0")
@@ -73,6 +77,12 @@ fn build_delivery_dsn(
     let date = mail_parser::DateTime::from_timestamp(now).to_rfc822();
     let boundary = format!("----tide-dsn-{}", now);
     let message_id = original_message_id(job);
+    let hostname = sanitize_field(hostname);
+    let from = sanitize_field(&job.from);
+    let to = sanitize_field(&job.to);
+    let queue_id = sanitize_field(&job.id);
+    let reason = sanitize_field(reason);
+    let status = sanitize_field(status);
     let mut out = Vec::new();
     out.extend_from_slice(
         format!(
@@ -84,7 +94,7 @@ fn build_delivery_dsn(
              Auto-Submitted: auto-replied\r\n\
              MIME-Version: 1.0\r\n\
              Content-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\r\n",
-            job.from,
+            from,
             now
         )
         .as_bytes(),
@@ -95,10 +105,9 @@ fn build_delivery_dsn(
     out.extend_from_slice(
         format!(
             "This is the mail system at {hostname}.\n\n\
-             Delivery to the following recipient {explanation}:\n\n    {}\n\n\
+             Delivery to the following recipient {explanation}:\n\n    {to}\n\n\
              Reason: {reason}\n\n\
-             The original message headers are attached.\n",
-            job.to
+             The original message headers are attached.\n"
         )
         .as_bytes(),
     );
@@ -118,18 +127,18 @@ fn build_delivery_dsn(
              Diagnostic-Code: smtp; {reason}\r\n\
              Original-Message-ID: {message_id}\r\n{}\
              ",
-            job.id,
+            queue_id,
             mail_parser::DateTime::from_timestamp(arrived).to_rfc822(),
             dsn_dates(job),
-            job.to,
+            to,
             job.orcpt
                 .as_ref()
-                .map(|orcpt| format!("Original-Recipient: {orcpt}\r\n"))
+                .map(|orcpt| format!("Original-Recipient: {}\r\n", sanitize_field(orcpt)))
                 .unwrap_or_default(),
             dsn_attempt_fields(job),
             job.envid
                 .as_ref()
-                .map(|envid| format!("Original-Envelope-Id: {envid}\r\n"))
+                .map(|envid| format!("Original-Envelope-Id: {}\r\n", sanitize_field(envid)))
                 .unwrap_or_default()
         )
         .as_bytes(),
@@ -172,7 +181,7 @@ fn dsn_dates(job: &OutboundJob) -> String {
                 .unwrap_or_else(|| epoch.to_string());
             format!("until;{date}")
         } else {
-            release.clone()
+            sanitize_field(release)
         };
         fields.push_str(&format!("Future-Release-Request: {value}\r\n"));
     }
@@ -182,7 +191,7 @@ fn dsn_dates(job: &OutboundJob) -> String {
 fn dsn_attempt_fields(job: &OutboundJob) -> String {
     let mut fields = String::new();
     if let Some(remote) = &job.remote_mta {
-        fields.push_str(&format!("Remote-MTA: dns; {remote}\r\n"));
+        fields.push_str(&format!("Remote-MTA: dns; {}\r\n", sanitize_field(remote)));
     }
     if let Some(last_attempt) = job.last_attempt_at {
         fields.push_str(&format!(
@@ -191,7 +200,7 @@ fn dsn_attempt_fields(job: &OutboundJob) -> String {
         ));
     }
     if let Some(log_id) = &job.final_log_id {
-        fields.push_str(&format!("Final-Log-ID: {log_id}\r\n"));
+        fields.push_str(&format!("Final-Log-ID: {}\r\n", sanitize_field(log_id)));
     }
     if let Some(retry_until) = job.will_retry_until {
         fields.push_str(&format!(
@@ -220,13 +229,13 @@ fn deliver_by_deadline(job: &OutboundJob) -> Option<i64> {
 
 fn original_message_id(job: &OutboundJob) -> String {
     if !job.message_id.is_empty() {
-        return format!("<{}@tide>", job.message_id);
+        return format!("<{}@tide>", sanitize_field(&job.message_id));
     }
     if let Some(value) = header_value(&job.raw, b"message-id") {
-        return normalize_message_id(&value);
+        return normalize_message_id(&sanitize_field(&value));
     }
     if let Some(value) = header_value(&job.raw, b"x-tide-queue-id") {
-        return format!("<{}@tide>", value);
+        return format!("<{}@tide>", sanitize_field(&value));
     }
     "<unknown@tide>".to_string()
 }
@@ -270,6 +279,10 @@ pub fn build_success_dsn(job: &OutboundJob, hostname: &str) -> Vec<u8> {
     };
     let boundary = format!("----tide-dsn-ok-{now}");
     let message_id = original_message_id(job);
+    let hostname = sanitize_field(hostname);
+    let from = sanitize_field(&job.from);
+    let to = sanitize_field(&job.to);
+    let queue_id = sanitize_field(&job.id);
     let mut out = Vec::new();
     out.extend_from_slice(
         format!(
@@ -281,15 +294,14 @@ pub fn build_success_dsn(job: &OutboundJob, hostname: &str) -> Vec<u8> {
              Auto-Submitted: auto-replied\r\n\
              MIME-Version: 1.0\r\n\
              Content-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\r\n",
-            job.from
+            from
         )
         .as_bytes(),
     );
     out.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
-             Delivery to the following recipient succeeded:\n\n    {}\n",
-            job.to
+             Delivery to the following recipient succeeded:\n\n    {to}\n"
         )
         .as_bytes(),
     );
@@ -308,17 +320,17 @@ pub fn build_success_dsn(job: &OutboundJob, hostname: &str) -> Vec<u8> {
              Action: delivered\r\n\
              Status: 2.0.0\r\n\
              Original-Message-ID: {message_id}\r\n",
-            job.id,
+            queue_id,
             mail_parser::DateTime::from_timestamp(arrived).to_rfc822(),
-            job.to,
+            to,
             job.orcpt
                 .as_ref()
-                .map(|orcpt| format!("Original-Recipient: {orcpt}\r\n"))
+                .map(|orcpt| format!("Original-Recipient: {}\r\n", sanitize_field(orcpt)))
                 .unwrap_or_default(),
             dsn_attempt_fields(job),
             job.envid
                 .as_ref()
-                .map(|envid| format!("Original-Envelope-Id: {envid}\r\n"))
+                .map(|envid| format!("Original-Envelope-Id: {}\r\n", sanitize_field(envid)))
                 .unwrap_or_default()
         )
         .as_bytes(),
@@ -451,6 +463,37 @@ mod tests {
         job.deliver_by = Some("3600;R".into());
         let deadline = deliver_by_deadline(&job).unwrap();
         assert!(deadline >= now_millis() / 1000 - 1);
+    }
+
+    #[test]
+    fn sanitizes_control_characters_in_dsn_headers() {
+        let mut job = job();
+        job.id = "job\r\nBcc: evil@example.com".into();
+        job.from = "alice@mail.local\r\nBcc: evil2@example.com".into();
+        job.to = "bob@example.com\nX-Injected: 1".into();
+        job.message_id = "m1\r\nBcc: evil3@example.com".into();
+        job.envid = Some("env\r\nBcc: evil4@example.com".into());
+        job.orcpt = Some("rfc822;bob@example.com\nBcc: evil5".into());
+        job.remote_mta = Some("mx.example.com\r\nBcc: evil6@example.com".into());
+        job.final_log_id = Some("log\r\nX-Injected: 2".into());
+        job.future_release = Some("until;1\r\nBcc: evil7@example.com".into());
+        let dsn = build_failure_dsn_with_status(
+            &job,
+            "mail.local\r\nBcc: evil8@example.com",
+            "reason\r\nBcc: evil9@example.com",
+            "5.0.0\r\nBcc: evil10@example.com",
+        );
+        let text = String::from_utf8_lossy(&dsn);
+        for line in text.lines() {
+            assert!(!line.starts_with("Bcc:"));
+            assert!(!line.starts_with("X-Injected:"));
+        }
+        let success = build_success_dsn(&job, "mail.local");
+        let success_text = String::from_utf8_lossy(&success);
+        for line in success_text.lines() {
+            assert!(!line.starts_with("Bcc:"));
+            assert!(!line.starts_with("X-Injected:"));
+        }
     }
 
     #[test]

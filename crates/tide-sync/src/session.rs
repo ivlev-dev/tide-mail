@@ -11,7 +11,7 @@ use tide_proto::{
 use crate::SyncError;
 use crate::backend::{SyncAuth as AuthProvider, SyncBackend};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub const REQUIRED_CAPABILITIES: u64 = capability::PUSH | capability::WATCH | capability::BLOBS;
 
@@ -31,6 +31,8 @@ pub struct ServerSession {
     server_id: String,
     state: ServerState,
     account_id: Option<String>,
+    auth_token: String,
+    device_id: String,
     cursor: Cursor,
     acked_cursor: Cursor,
 }
@@ -47,6 +49,8 @@ impl ServerSession {
             server_id: server_id.into(),
             state: ServerState::AwaitHello,
             account_id: None,
+            auth_token: String::new(),
+            device_id: String::new(),
             cursor: Cursor::default(),
             acked_cursor: Cursor::default(),
         }
@@ -127,6 +131,8 @@ impl ServerSession {
                     .authenticate(&auth.account_id, &auth.token, &auth.device_id)
                     .map_err(SyncError::Unauthorized)?;
                 self.account_id = Some(auth.account_id.clone());
+                self.auth_token = auth.token.clone();
+                self.device_id = auth.device_id.clone();
                 self.cursor = self.backend.cursor(&auth.account_id)?;
                 self.acked_cursor = self.cursor;
                 self.state = ServerState::Ready;
@@ -145,6 +151,9 @@ impl ServerSession {
             .account_id
             .clone()
             .ok_or_else(|| SyncError::InvalidState("not authenticated".into()))?;
+        self.auth
+            .authenticate(&account_id, &self.auth_token, &self.device_id)
+            .map_err(SyncError::Unauthorized)?;
         match frame.kind {
             kind::PULL => {
                 let request = SyncPull::decode(&frame.payload)?;
@@ -178,11 +187,19 @@ impl ServerSession {
                 if ack.account_id != account_id {
                     return Err(SyncError::Unauthorized("account mismatch".into()));
                 }
+                if ack.cursor.seq > self.cursor.seq {
+                    return Err(SyncError::InvalidState(
+                        "ACK cursor is ahead of delivered cursor".into(),
+                    ));
+                }
+                if ack.cursor.lane != 0
+                    && self.cursor.lane != 0
+                    && ack.cursor.lane != self.cursor.lane
+                {
+                    return Err(SyncError::InvalidState("ACK lane mismatch".into()));
+                }
                 if ack.cursor.seq > self.acked_cursor.seq {
                     self.acked_cursor = ack.cursor;
-                }
-                if ack.cursor.seq > self.cursor.seq {
-                    self.cursor = ack.cursor;
                 }
                 let confirmation = SyncChanges {
                     next_cursor: self.cursor,
@@ -224,7 +241,11 @@ impl ServerSession {
     fn watch(&mut self, account_id: &str, request: SyncWatch) -> Result<Vec<Frame>, SyncError> {
         let timeout_ms = request.timeout_ms.min(MAX_WATCH_TIMEOUT_MS);
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-        let mut cursor = self.resolve_cursor(request.cursor);
+        let mut cursor = if request.cursor == Cursor::default() {
+            self.acked_cursor
+        } else {
+            self.resolve_cursor(request.cursor)
+        };
         loop {
             let changes = self
                 .backend
@@ -247,8 +268,12 @@ impl ServerSession {
     }
 
     fn resolve_cursor(&self, requested: Cursor) -> Cursor {
-        if requested == Cursor::default() && self.acked_cursor != Cursor::default() {
-            self.acked_cursor
+        if requested.lane == 0 && self.acked_cursor.lane != 0 {
+            Cursor {
+                lane: self.acked_cursor.lane,
+                seq: requested.seq,
+                epoch: requested.epoch,
+            }
         } else {
             requested
         }

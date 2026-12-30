@@ -9,6 +9,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::config::TlsSettings;
 
+pub fn handshake_timeout(secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(secs.clamp(1, 300))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
     #[error("ошибка TLS: {0}")]
@@ -64,6 +68,13 @@ mod tests {
         };
         let acceptor = build_acceptor(&settings, "localhost").unwrap();
         assert!(acceptor.is_some());
+    }
+
+    #[test]
+    fn handshake_timeout_is_bounded() {
+        assert_eq!(handshake_timeout(0), std::time::Duration::from_secs(1));
+        assert_eq!(handshake_timeout(10), std::time::Duration::from_secs(10));
+        assert_eq!(handshake_timeout(1000), std::time::Duration::from_secs(300));
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write as IoWrite;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,12 +45,14 @@ const MAX_AUTH_KEYS: usize = 4096;
 
 pub struct RateLimiter {
     state: Mutex<HashMap<String, VecDeque<Instant>>>,
+    byte_state: Mutex<HashMap<String, (Instant, u64)>>,
 }
 
 impl RateLimiter {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(HashMap::new()),
+            byte_state: Mutex::new(HashMap::new()),
         }
     }
 
@@ -93,6 +96,39 @@ impl RateLimiter {
             false
         } else {
             entries.push_back(now);
+            true
+        }
+    }
+
+    pub fn allow_bytes(&self, key: &str, bytes: u64, limit_bytes: u64, window: Duration) -> bool {
+        if limit_bytes == 0 {
+            return true;
+        }
+        if bytes > limit_bytes {
+            return false;
+        }
+        let now = Instant::now();
+        let mut state = self.byte_state.lock();
+        if !state.contains_key(key) && state.len() >= MAX_TRACKED_KEYS {
+            state.retain(|_, (instant, _)| now.duration_since(*instant) <= window);
+            if state.len() >= MAX_TRACKED_KEYS {
+                if let Some(oldest) = state
+                    .iter()
+                    .min_by_key(|(_, (instant, _))| *instant)
+                    .map(|(key, _)| key.clone())
+                {
+                    state.remove(&oldest);
+                }
+            }
+        }
+        let entry = state.entry(key.to_string()).or_insert((now, 0));
+        if now.duration_since(entry.0) > window {
+            *entry = (now, 0);
+        }
+        if entry.1.saturating_add(bytes) > limit_bytes {
+            false
+        } else {
+            entry.1 = entry.1.saturating_add(bytes);
             true
         }
     }
@@ -224,6 +260,7 @@ impl AuditLog {
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)
         {
             let _ = file.write_all(line.as_bytes());
@@ -264,6 +301,7 @@ pub struct SecurityState {
     pub smtp_commands_pm: u32,
     pub smtp_auth_pm: u32,
     pub sync_fpm: u32,
+    pub smtp_data_bytes_pm: u64,
 }
 
 impl SecurityState {
@@ -291,6 +329,7 @@ impl SecurityState {
             smtp_commands_pm: config.smtp_commands_per_minute,
             smtp_auth_pm: config.smtp_auth_attempts_per_minute,
             sync_fpm: config.sync_frames_per_minute,
+            smtp_data_bytes_pm: u64::from(config.smtp_data_bytes_per_minute),
         })
     }
 }
@@ -329,6 +368,28 @@ mod tests {
     }
 
     #[test]
+    fn byte_rate_limiter_enforces_budget() {
+        let limiter = RateLimiter::new();
+        let window = Duration::from_secs(60);
+        assert!(limiter.allow_bytes("k", 60, 100, window));
+        assert!(limiter.allow_bytes("k", 40, 100, window));
+        assert!(!limiter.allow_bytes("k", 1, 100, window));
+        assert!(!limiter.allow_bytes("k2", 101, 100, window));
+        assert!(limiter.allow_bytes("k", 100, 0, window));
+    }
+
+    #[test]
+    fn audit_log_uses_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        let log = AuditLog::new(Some(path.clone()), true, path.clone());
+        log.record("event", "details");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
     fn auth_guard_bounds_keys_and_normalizes_account() {
         let guard = AuthGuard::new(1, 300);
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -345,7 +406,7 @@ mod tests {
         let huge = "a".repeat(1024 * 1024);
         guard.record_failure(ip, &huge);
         assert!(guard.tracked_keys() <= MAX_AUTH_KEYS);
-        for (key, _) in guard.state.lock().iter() {
+        for key in guard.state.lock().keys() {
             assert!(key.len() <= 64 + crate::auth::MAX_ACCOUNT_ID_LEN);
         }
     }

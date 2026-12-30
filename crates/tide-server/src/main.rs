@@ -14,6 +14,7 @@ mod reporting;
 mod runtime;
 mod scan_queue;
 mod security;
+mod shutdown;
 mod smtp;
 mod sync_server;
 mod tls;
@@ -32,6 +33,10 @@ use crate::auth::Registry;
 use crate::config::Config;
 
 fn main() {
+    if let Err(error) = shutdown::install_signal_handlers() {
+        eprintln!("signals: {error}");
+        std::process::exit(1);
+    }
     let replica_mode = std::env::args().any(|argument| argument == "--replica");
     let config_path = std::env::args()
         .skip(1)
@@ -130,9 +135,11 @@ fn main() {
                     }
                     Ok(None) if config.server.standby => {
                         eprintln!("standby: fencing lock is held by primary, retrying");
-                        std::thread::sleep(std::time::Duration::from_secs(
+                        if shutdown::interrupted_sleep(std::time::Duration::from_secs(
                             config.server.standby_retry_secs.max(1),
-                        ));
+                        )) {
+                            std::process::exit(0);
+                        }
                     }
                     Ok(None) => {
                         eprintln!("fencing lock is held by another process");
@@ -150,9 +157,11 @@ fn main() {
                 Ok(db) => break db,
                 Err(tide_store::StoreError::Locked) if config.server.standby => {
                     eprintln!("standby: database is locked by primary, retrying");
-                    std::thread::sleep(std::time::Duration::from_secs(
+                    if shutdown::interrupted_sleep(std::time::Duration::from_secs(
                         config.server.standby_retry_secs.max(1),
-                    ));
+                    )) {
+                        std::process::exit(0);
+                    }
                 }
                 Err(error) => {
                     eprintln!("не удалось открыть хранилище: {error}");
@@ -186,7 +195,7 @@ fn main() {
             Ok(authenticator) => Some(std::sync::Arc::new(authenticator)),
             Err(error) => {
                 eprintln!("email auth init: {error}");
-                None
+                std::process::exit(1);
             }
         }
     } else {
@@ -250,6 +259,7 @@ fn main() {
     } else {
         None
     };
+    let metrics = Arc::new(metrics::Metrics::new());
     let outbound = if config.server.outbound_enabled {
         let outbound_dir = config
             .server
@@ -278,12 +288,13 @@ fn main() {
             reports.clone(),
             email_auth.clone(),
             outbound_auth,
+            config.outbound.relay_host.clone(),
+            Some(Arc::clone(&metrics)),
         ))
     } else {
         None
     };
     let security = security::SecurityState::new(&config.server);
-    let metrics = Arc::new(metrics::Metrics::new());
     let app = App::new(
         config.clone(),
         db,
@@ -335,6 +346,12 @@ fn main() {
     }
     for thread in threads {
         let _ = thread.join();
+    }
+    if shutdown::is_shutdown_requested() {
+        eprintln!("shutdown: flushing storage");
+        if let Err(error) = runtime::shared().block_on(app.db.flush()) {
+            eprintln!("shutdown: flush failed: {error}");
+        }
     }
 }
 
@@ -425,10 +442,13 @@ fn run_worker(app: Arc<App>, worker_index: usize) {
                 }
             });
         }
-        std::future::pending::<()>().await;
-        #[allow(unreachable_code)]
-        {
-            let _ = &app;
+        loop {
+            if shutdown::is_shutdown_requested() {
+                break;
+            }
+            monoio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        monoio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let _ = &app;
     });
 }

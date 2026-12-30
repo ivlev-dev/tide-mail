@@ -12,6 +12,7 @@ const DEFAULT_RESTORE_FOLDER: &str = "INBOX";
 pub struct ScanTask {
     pub message_id: String,
     pub account_id: String,
+    #[allow(dead_code)]
     pub from_quarantine: bool,
     pub original_mailbox: Option<String>,
 }
@@ -56,8 +57,17 @@ impl ScanQueue {
                 for task in initial {
                     process(&db, &scanner, &infected, &worker_quarantine, &restore, task);
                 }
-                while let Ok(task) = rx.recv() {
-                    process(&db, &scanner, &infected, &worker_quarantine, &restore, task);
+                loop {
+                    if crate::shutdown::is_shutdown_requested() {
+                        break;
+                    }
+                    match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                        Ok(task) => {
+                            process(&db, &scanner, &infected, &worker_quarantine, &restore, task);
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             })
             .expect("antivirus worker");

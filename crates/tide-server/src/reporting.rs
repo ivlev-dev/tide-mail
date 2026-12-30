@@ -101,7 +101,7 @@ impl Reports {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn record_dmarc(
         &self,
         domain: &str,
@@ -256,13 +256,18 @@ impl Reports {
         std::thread::Builder::new()
             .name("tide-reports".into())
             .spawn(move || {
-                std::thread::sleep(interval);
+                if crate::shutdown::interrupted_sleep(interval) {
+                    return;
+                }
                 loop {
                     let sent = reports.flush(&outbound);
                     if sent > 0 {
                         eprintln!("reports: sent {sent}");
                     }
-                    std::thread::sleep(interval);
+                    if crate::shutdown::interrupted_sleep(interval) {
+                        let _ = reports.flush(&outbound);
+                        return;
+                    }
                 }
             })
             .ok();

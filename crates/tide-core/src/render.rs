@@ -50,14 +50,14 @@ pub fn render_raw(message: &Message) -> Vec<u8> {
                 &mut out,
                 &boundary,
                 "text/html",
-                message.body_html.as_deref().unwrap_or_default(),
+                &crate::sanitize_html(message.body_html.as_deref().unwrap_or_default()),
             );
             out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         } else {
             out.extend_from_slice(
                 b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
             );
-            out.extend_from_slice(message.body_text.replace('\n', "\r\n").as_bytes());
+            out.extend_from_slice(normalize_crlf(&message.body_text).as_bytes());
         }
         return out;
     }
@@ -77,7 +77,7 @@ pub fn render_raw(message: &Message) -> Vec<u8> {
             &mut out,
             &alt,
             "text/html",
-            message.body_html.as_deref().unwrap_or_default(),
+            &crate::sanitize_html(message.body_html.as_deref().unwrap_or_default()),
         );
         out.extend_from_slice(format!("--{alt}--\r\n").as_bytes());
     } else {
@@ -85,7 +85,7 @@ pub fn render_raw(message: &Message) -> Vec<u8> {
         out.extend_from_slice(
             b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
         );
-        out.extend_from_slice(message.body_text.replace('\n', "\r\n").as_bytes());
+        out.extend_from_slice(normalize_crlf(&message.body_text).as_bytes());
         out.extend_from_slice(b"\r\n");
     }
     for attachment in &message.attachments {
@@ -123,8 +123,26 @@ fn text_part(out: &mut Vec<u8>, boundary: &str, content_type: &str, body: &str) 
         )
         .as_bytes(),
     );
-    out.extend_from_slice(body.replace('\n', "\r\n").as_bytes());
+    out.extend_from_slice(normalize_crlf(body).as_bytes());
     out.extend_from_slice(b"\r\n");
+}
+
+fn normalize_crlf(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 16);
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push_str("\r\n");
+        } else if ch == '\n' {
+            out.push_str("\r\n");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn format_addresses(addresses: &[Address]) -> String {
@@ -190,6 +208,26 @@ mod tests {
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.attachments[0].filename, "report.txt");
         assert_eq!(parsed.attachments[0].data, b"hello");
+    }
+
+    #[test]
+    fn normalizes_crlf_without_duplicates() {
+        assert_eq!(normalize_crlf("a\nb\r\nc\rd"), "a\r\nb\r\nc\r\nd");
+    }
+
+    #[test]
+    fn removes_active_html_content() {
+        let raw = concat!(
+            "From: ann@example.com\r\n",
+            "Subject: x\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<p onclick=\"evil()\">Hi</p><script>alert(1)</script>",
+        );
+        let message = parse_message(raw.as_bytes(), "alice", "INBOX", "m1").unwrap();
+        let html = message.body_html.unwrap();
+        assert!(!html.contains("script"));
+        assert!(!html.contains("onclick"));
+        assert!(html.contains("Hi"));
     }
 
     #[test]

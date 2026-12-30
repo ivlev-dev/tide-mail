@@ -6,6 +6,7 @@ use crate::api::{ErrorResponse, MessageMeta};
 pub struct Cursor {
     pub lane: u32,
     pub seq: u64,
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, SilentProto)]

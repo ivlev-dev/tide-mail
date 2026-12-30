@@ -113,6 +113,14 @@ pub struct ServerSettings {
     pub metrics_enabled: bool,
     #[serde(default = "default_true")]
     pub metrics_require_auth: bool,
+    #[serde(default = "default_true")]
+    pub require_tls: bool,
+    #[serde(default)]
+    pub allow_plaintext_sync: bool,
+    #[serde(default = "default_tls_handshake_timeout")]
+    pub tls_handshake_timeout_secs: u64,
+    #[serde(default = "default_smtp_data_bytes_pm")]
+    pub smtp_data_bytes_per_minute: u32,
 }
 
 fn default_true() -> bool {
@@ -157,6 +165,14 @@ fn default_auth_lockout() -> u64 {
 
 fn default_snapshot_interval() -> u64 {
     300
+}
+
+fn default_tls_handshake_timeout() -> u64 {
+    10
+}
+
+fn default_smtp_data_bytes_pm() -> u32 {
+    64 * 1024 * 1024
 }
 
 impl Default for ServerSettings {
@@ -209,6 +225,10 @@ impl Default for ServerSettings {
             fencing_path: None,
             metrics_enabled: true,
             metrics_require_auth: true,
+            require_tls: true,
+            allow_plaintext_sync: false,
+            tls_handshake_timeout_secs: default_tls_handshake_timeout(),
+            smtp_data_bytes_per_minute: default_smtp_data_bytes_pm(),
         }
     }
 }
@@ -371,6 +391,8 @@ pub struct OutboundSettings {
     pub auth_user: String,
     #[serde(default)]
     pub auth_password: String,
+    #[serde(default)]
+    pub relay_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +463,9 @@ impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)?;
+        if let Some(warning) = permission_warning(path) {
+            eprintln!("{warning}");
+        }
         let mut config: Self = toml::from_str(&text)?;
         config.normalize();
         config.validate()?;
@@ -463,6 +488,9 @@ impl Config {
         }
         if self.server.sync_addr.as_deref() == Some("") {
             self.server.sync_addr = None;
+        }
+        if let Some(host) = self.outbound.relay_host.as_mut() {
+            *host = host.trim().to_string();
         }
     }
 
@@ -512,6 +540,11 @@ impl Config {
         if !(1..=8760).contains(&self.server.token_ttl_hours) {
             return Err(ConfigError::Invalid(
                 "token_ttl_hours must be 1..=8760".into(),
+            ));
+        }
+        if !(1..=300).contains(&self.server.tls_handshake_timeout_secs) {
+            return Err(ConfigError::Invalid(
+                "tls_handshake_timeout_secs must be 1..=300".into(),
             ));
         }
         if let Some(token) = self.server.admin_token.as_deref() {
@@ -572,6 +605,23 @@ impl Config {
                 "cert_path and key_path must be set together".into(),
             ));
         }
+        let tls_configured =
+            self.tls.self_signed || (self.tls.cert_path.is_some() && self.tls.key_path.is_some());
+        if self.server.sync_addr.is_some() && !tls_configured && !self.server.allow_plaintext_sync {
+            return Err(ConfigError::Invalid(
+                "sync_addr requires TLS; set allow_plaintext_sync = true only for development"
+                    .into(),
+            ));
+        }
+        if self.tls.self_signed
+            && !self.server.http_tls
+            && !self.server.http_addr.is_empty()
+            && !address_is_loopback(&self.server.http_addr)
+        {
+            return Err(ConfigError::Invalid(
+                "self_signed HTTP requires http_tls = true for a non-loopback http_addr".into(),
+            ));
+        }
         if self.spam.enabled {
             if !self.spam.threshold.is_finite() || self.spam.threshold < 0.0 {
                 return Err(ConfigError::Invalid(
@@ -617,6 +667,32 @@ impl Config {
                 "outbound.auth_user and outbound.auth_password must be set together".into(),
             ));
         }
+        if let Some(host) = self.outbound.relay_host.as_deref() {
+            let trimmed = host.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 253
+                || trimmed
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control())
+            {
+                return Err(ConfigError::Invalid(
+                    "outbound.relay_host must be a valid hostname".into(),
+                ));
+            }
+        }
+        if (!self.outbound.auth_user.is_empty() || !self.outbound.auth_password.is_empty())
+            && self
+                .outbound
+                .relay_host
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "outbound.relay_host is required when outbound AUTH credentials are set".into(),
+            ));
+        }
         if !self.replica.primary_url.is_empty() {
             if !(self.replica.primary_url.starts_with("http://")
                 || self.replica.primary_url.starts_with("https://"))
@@ -660,6 +736,12 @@ impl Config {
                     account.email
                 )));
             }
+            if is_placeholder_password(&account.password) {
+                return Err(ConfigError::Invalid(format!(
+                    "account {} uses a placeholder password",
+                    account.email
+                )));
+            }
             if !emails.insert(email) {
                 return Err(ConfigError::Invalid(format!(
                     "duplicate account {}",
@@ -668,6 +750,57 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+const PLACEHOLDER_PASSWORDS: &[&str] = &[
+    "change-me",
+    "changeme",
+    "change_me",
+    "password",
+    "admin",
+    "replace_with_strong_password",
+];
+
+const PLACEHOLDER_ADMIN_TOKENS: &[&str] = &["change-admin-token", "change-me", "changeme"];
+
+fn is_placeholder_password(value: &str) -> bool {
+    let normalized = value.trim().to_ascii_lowercase();
+    PLACEHOLDER_PASSWORDS.contains(&normalized.as_str())
+}
+
+fn is_placeholder_admin_token(value: &str) -> bool {
+    let normalized = value.trim().to_ascii_lowercase();
+    PLACEHOLDER_ADMIN_TOKENS.contains(&normalized.as_str())
+}
+
+fn permission_warning(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Some(format!(
+                "warning: {} has mode {:o}; set chmod 600 to protect credentials",
+                path.display(),
+                mode
+            ));
+        }
+    }
+    None
+}
+
+fn address_is_loopback(address: &str) -> bool {
+    let Some((host, _)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => false,
     }
 }
 
@@ -680,6 +813,11 @@ fn validate_admin_token(token: &str, name: &str) -> Result<(), ConfigError> {
     if token.len() < 8 {
         return Err(ConfigError::Invalid(format!(
             "{name} must be at least 8 bytes"
+        )));
+    }
+    if is_placeholder_admin_token(token) {
+        return Err(ConfigError::Invalid(format!(
+            "{name} must not use a placeholder value"
         )));
     }
     if token
@@ -722,6 +860,8 @@ pub enum ConfigError {
 }
 
 pub const SAMPLE_CONFIG: &str = r#"# Tide Mail configuration
+# Скопируйте файл, задайте надежные пароли и токены, затем запустите сервер.
+# Не используйте примерные значения паролей и токенов в production.
 [server]
 hostname = "mail.local"
 data_path = "./data/mail.tide"
@@ -745,14 +885,20 @@ mta_sts = true
 dane = false
 # outbound_dir = "./data/outbound"
 snapshot_interval_secs = 300
-# admin_token = "change-me"
+# admin_token = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ТОКЕН_ДЛИНОЙ_32+_СИМВОЛА"
+# admin_token_env = "TIDE_ADMIN_TOKEN"
 # backup_dir = "./backups"
 blob_gc_grace_secs = 3600
 standby = false
 standby_retry_secs = 2
+require_tls = true
+allow_plaintext_sync = false
+tls_handshake_timeout_secs = 10
+smtp_data_bytes_per_minute = 67108864
 
 [tls]
-# Оставьте пустым для самоподписанного сертификата.
+# Для production укажите cert_path и key_path. self_signed допустим только
+# для loopback HTTP или http_tls.
 self_signed = true
 # cert_path = "./certs/fullchain.pem"
 # key_path = "./certs/privkey.pem"
@@ -789,7 +935,7 @@ reject_threshold = 15.0
 # imap_enabled = false
 # imap_hosts = ["imap.example.com"]
 # imap_user = "submit"
-# imap_password = "change-me"
+# imap_password = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ПАРОЛЬ"
 # imap_port = 993
 # imap_starttls = false
 
@@ -802,10 +948,11 @@ reject_threshold = 15.0
 # dkim2 = true
 # dkim2_selector = "dkim2"
 
-[[accounts]]
-email = "alice@mail.local"
-password = "change-me"
-name = "Alice"
+# Раскомментируйте и замените пароль на надежный перед запуском:
+# [[accounts]]
+# email = "alice@mail.local"
+# password = "REPLACE_WITH_STRONG_PASSWORD"
+# name = "Alice"
 "#;
 
 #[cfg(test)]
@@ -876,6 +1023,86 @@ password = "secret"
     }
 
     #[test]
+    fn accepts_sample_config_and_rejects_placeholders() {
+        assert!(config(SAMPLE_CONFIG).is_ok());
+        let text = minimal().replace("password = \"secret\"", "password = \"change-me\"");
+        assert!(config(&text).is_err());
+        for password in [
+            "changeme",
+            "password",
+            "admin",
+            "REPLACE_WITH_STRONG_PASSWORD",
+        ] {
+            let text = minimal().replace(
+                "password = \"secret\"",
+                &format!("password = \"{password}\""),
+            );
+            assert!(config(&text).is_err(), "password {password}");
+        }
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nadmin_token = \"change-admin-token\"",
+        );
+        assert!(config(&text).is_err());
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nadmin_token = \"change-me\"",
+        );
+        assert!(config(&text).is_err());
+    }
+
+    #[test]
+    fn validates_tls_requirements_and_relay_host() {
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nsync_addr = \"127.0.0.1:9093\"",
+        );
+        assert!(config(&text).is_err());
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\nsync_addr = \"127.0.0.1:9093\"\nallow_plaintext_sync = true",
+        );
+        assert!(config(&text).is_ok());
+        let non_loopback = minimal().replace("127.0.0.1:8080", "0.0.0.0:8080");
+        let text = format!("{}\n[tls]\nself_signed = true\n", non_loopback);
+        assert!(config(&text).is_err());
+        let text = format!(
+            "{}\n[tls]\nself_signed = true\n",
+            minimal().replace(
+                "outbound_enabled = false",
+                "outbound_enabled = false\nhttp_tls = true"
+            )
+        );
+        assert!(config(&text).is_ok());
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\ntls_handshake_timeout_secs = 0",
+        );
+        assert!(config(&text).is_err());
+        let text = minimal().replace(
+            "outbound_enabled = false",
+            "outbound_enabled = false\ntls_handshake_timeout_secs = 301",
+        );
+        assert!(config(&text).is_err());
+        let with_auth = format!(
+            "{}\n[outbound]\nauth_user = \"relay\"\nauth_password = \"relay-secret\"\n",
+            minimal().replace("outbound_enabled = false", "outbound_enabled = true")
+        );
+        assert!(config(&with_auth).is_err());
+        let with_relay = format!(
+            "{}\n[outbound]\nrelay_host = \"relay.example.com\"\nauth_user = \"relay\"\nauth_password = \"relay-secret\"\n",
+            minimal().replace("outbound_enabled = false", "outbound_enabled = true")
+        );
+        assert!(config(&with_relay).is_ok());
+        let bad_relay = format!("{}\n[outbound]\nrelay_host = \"bad host\"\n", minimal());
+        assert!(config(&bad_relay).is_err());
+        assert!(super::address_is_loopback("127.0.0.1:8080"));
+        assert!(super::address_is_loopback("localhost:8080"));
+        assert!(super::address_is_loopback("[::1]:8080"));
+        assert!(!super::address_is_loopback("0.0.0.0:8080"));
+    }
+
+    #[test]
     fn rejects_duplicate_accounts() {
         let text = format!(
             "{}\n[[accounts]]\nemail = \"ALICE@mail.local\"\npassword = \"other\"\n",
@@ -914,6 +1141,18 @@ password = "secret"
             minimal()
         );
         assert!(config(&text).is_ok());
+    }
+
+    #[test]
+    fn reports_world_readable_config_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tide.toml");
+        std::fs::write(&path, minimal()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(permission_warning(&path).is_none());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(permission_warning(&path).is_some());
     }
 
     #[test]

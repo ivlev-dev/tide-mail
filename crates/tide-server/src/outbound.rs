@@ -1,14 +1,16 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::Write as IoWrite;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Sender, TrySendError, bounded, unbounded};
 use mail_auth::MessageAuthenticator;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -17,7 +19,9 @@ use tide_smtp::SmtpClient;
 use uuid::Uuid;
 
 use crate::config::DkimSettings;
+use crate::metrics::Metrics;
 use crate::reporting::Reports;
+use crate::shutdown;
 use crate::tls_policy::{DaneLookup, MtaStsCache, MtaStsMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,12 +107,16 @@ impl DelayScheduler {
             .spawn(move || {
                 let mut heap = BinaryHeap::new();
                 loop {
+                    if shutdown::is_shutdown_requested() {
+                        break;
+                    }
                     let timeout = heap
                         .peek()
                         .map(|item: &ScheduledJob| {
                             item.at.saturating_duration_since(Instant::now())
                         })
-                        .unwrap_or(Duration::from_secs(60));
+                        .unwrap_or(Duration::from_secs(60))
+                        .min(Duration::from_millis(250));
                     match rx.recv_timeout(timeout) {
                         Ok((at, job)) => {
                             let seq = counter.fetch_add(1, AtomicOrdering::Relaxed);
@@ -118,7 +126,18 @@ impl DelayScheduler {
                             let now = Instant::now();
                             while heap.peek().is_some_and(|item| item.at <= now) {
                                 if let Some(item) = heap.pop() {
-                                    let _ = outbound.send(item.job);
+                                    match outbound.try_send(item.job) {
+                                        Ok(()) => {}
+                                        Err(TrySendError::Full(job)) => {
+                                            let seq = counter.fetch_add(1, AtomicOrdering::Relaxed);
+                                            heap.push(ScheduledJob {
+                                                at: Instant::now() + Duration::from_secs(5),
+                                                seq,
+                                                job,
+                                            });
+                                        }
+                                        Err(TrySendError::Disconnected(_)) => break,
+                                    }
                                 }
                             }
                         }
@@ -135,6 +154,8 @@ impl DelayScheduler {
         let _ = self.tx.send((at, job));
     }
 }
+
+const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 pub struct OutboundQueue {
@@ -155,10 +176,12 @@ impl OutboundQueue {
         reports: Option<Arc<Reports>>,
         authenticator: Option<Arc<MessageAuthenticator>>,
         auth: Option<Arc<(String, String)>>,
+        relay_host: Option<String>,
+        metrics: Option<Arc<Metrics>>,
     ) -> Arc<Self> {
         let dir = dir.into();
         let _ = fs::create_dir_all(&dir);
-        let (tx, rx) = unbounded::<OutboundJob>();
+        let (tx, rx) = bounded::<OutboundJob>(OUTBOUND_QUEUE_CAPACITY);
         let workdir = dir.clone();
         let policy = Arc::clone(&mta_sts);
         let delays = DelayScheduler::start(tx.clone());
@@ -175,7 +198,9 @@ impl OutboundQueue {
             }
         }
         for job in initial {
-            let _ = tx.send(job);
+            if matches!(tx.try_send(job), Err(TrySendError::Full(_))) {
+                eprintln!("outbound: queue is full while restoring persisted jobs");
+            }
         }
         for index in 0..4 {
             let rx = rx.clone();
@@ -186,12 +211,22 @@ impl OutboundQueue {
             let reports = reports.clone();
             let authenticator = authenticator.clone();
             let auth = auth.clone();
+            let relay_host = relay_host.clone();
+            let metrics = metrics.clone();
             let workdir = workdir.clone();
             let delays = delays.clone();
             std::thread::Builder::new()
                 .name(format!("tide-outbound-{index}"))
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
+                    loop {
+                        if shutdown::is_shutdown_requested() {
+                            break;
+                        }
+                        let job = match rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(job) => job,
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        };
                         deliver_with_retry(
                             &hostname,
                             dkim.as_ref(),
@@ -204,6 +239,8 @@ impl OutboundQueue {
                             reports.as_ref(),
                             authenticator.as_ref(),
                             auth.as_ref().map(|value| value.as_ref()),
+                            relay_host.as_deref(),
+                            metrics.as_ref(),
                             &delays,
                             &job,
                         );
@@ -221,11 +258,26 @@ impl OutboundQueue {
         let Some(job) = write_job(&self.dir, job) else {
             return false;
         };
-        self.tx.send(job).is_ok()
+        let job_id = job.id.clone();
+        match self.tx.try_send(job) {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = fs::remove_file(self.dir.join(format!("{job_id}.bin")));
+                sync_dir(&self.dir);
+                false
+            }
+        }
     }
 
     pub fn queued(&self) -> usize {
         self.tx.len()
+    }
+
+    pub fn has_capacity(&self, count: usize) -> bool {
+        match self.tx.capacity() {
+            Some(capacity) => capacity.saturating_sub(self.tx.len()) >= count,
+            None => true,
+        }
     }
 
     pub fn job(from: impl Into<String>, to: impl Into<String>, raw: Vec<u8>) -> OutboundJob {
@@ -368,6 +420,8 @@ fn deliver_with_retry(
     reports: Option<&Arc<Reports>>,
     authenticator: Option<&Arc<MessageAuthenticator>>,
     auth: Option<&(String, String)>,
+    relay_host: Option<&str>,
+    metrics: Option<&Arc<Metrics>>,
     delays: &DelayScheduler,
     job: &OutboundJob,
 ) {
@@ -438,6 +492,7 @@ fn deliver_with_retry(
             if dsn_enabled
                 && !job.dsn
                 && !job.from.is_empty()
+                && !suppress_delayed_dsn(job.notify.as_deref())
                 && !crate::dsn::is_auto_submitted(&job.raw)
             {
                 let mut delayed_job = job.clone();
@@ -453,17 +508,19 @@ fn deliver_with_retry(
             }
         }
     }
-    match deliver_once(hostname, tls, policy, dane, reports, auth, job, &raw) {
+    match deliver_once(
+        hostname, tls, policy, dane, reports, auth, relay_host, job, &raw,
+    ) {
         Ok(host) => {
             eprintln!("outbound {} -> {}: delivered", job.from, job.to);
+            if let Some(metrics) = metrics {
+                metrics.record_outbound(true);
+            }
             let mut delivered_job = job.clone();
             delivered_job.remote_mta = Some(host);
             delivered_job.last_attempt_at = Some(now_secs());
             delivered_job.final_log_id = Some(delivered_job.id.clone());
-            let wants_success = job
-                .notify
-                .as_deref()
-                .is_some_and(|notify| notify.split(',').any(|value| value == "SUCCESS"));
+            let wants_success = notify_has(job.notify.as_deref(), "SUCCESS");
             if wants_success
                 && dsn_enabled
                 && !job.dsn
@@ -502,14 +559,11 @@ fn deliver_with_retry(
                 record_tls_failure(reports, &attempted, &failure.message, failure.policy_type);
             }
             if !failure.permanent && age < MAX_JOB_AGE_SECS {
-                let notify = job.notify.as_deref().unwrap_or("");
-                let suppress_dsn = notify.split(',').any(|value| value == "NEVER")
-                    || (!notify.is_empty() && !notify.split(',').any(|value| value == "FAILURE"));
                 if attempt == DELAYED_DSN_ATTEMPT
                     && dsn_enabled
                     && !job.dsn
                     && !job.from.is_empty()
-                    && !suppress_dsn
+                    && !suppress_delayed_dsn(job.notify.as_deref())
                     && !crate::dsn::is_auto_submitted(&job.raw)
                 {
                     send_dsn(
@@ -534,6 +588,9 @@ fn deliver_with_retry(
             } else {
                 "delivery attempt failed"
             };
+            if let Some(metrics) = metrics {
+                metrics.record_outbound(false);
+            }
             fail_permanently(
                 hostname,
                 dsn_enabled,
@@ -571,7 +628,9 @@ fn send_dsn(dir: &Path, sender: &Sender<OutboundJob>, job: &OutboundJob, raw: Ve
         attempts: 0,
     };
     if let Some(dsn_job) = write_job(dir, dsn_job) {
-        let _ = sender.send(dsn_job);
+        if matches!(sender.try_send(dsn_job), Err(TrySendError::Full(_))) {
+            eprintln!("outbound: queue is full, delayed dsn remains persisted");
+        }
     }
 }
 
@@ -655,13 +714,10 @@ fn fail_permanently(
     reason: &str,
     status: &str,
 ) {
-    let notify = job.notify.as_deref().unwrap_or("");
-    let suppress_dsn = notify.split(',').any(|value| value == "NEVER")
-        || (!notify.is_empty() && !notify.split(',').any(|value| value == "FAILURE"));
     if dsn_enabled
         && !job.dsn
         && !job.from.is_empty()
-        && !suppress_dsn
+        && !suppress_failure_dsn(job.notify.as_deref())
         && !crate::dsn::is_auto_submitted(&job.raw)
     {
         let dsn = crate::dsn::build_failure_dsn_with_status(job, hostname, reason, status);
@@ -688,7 +744,9 @@ fn fail_permanently(
             attempts: 0,
         };
         if let Some(dsn_job) = write_job(dir, dsn_job) {
-            let _ = sender.send(dsn_job);
+            if matches!(sender.try_send(dsn_job), Err(TrySendError::Full(_))) {
+                eprintln!("outbound: queue is full, failure dsn remains persisted");
+            }
         }
     }
     let _ = fs::remove_file(dir.join(format!("{}.bin", job.id)));
@@ -709,13 +767,86 @@ fn write_job(dir: &Path, mut job: OutboundJob) -> Option<OutboundJob> {
     let temp = dir.join(format!("{}.tmp", job.id));
     let bytes = bincode::serialize(&job).ok()?;
     {
-        let mut file = fs::File::create(&temp).ok()?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)
+            .ok()?;
         file.write_all(&bytes).ok()?;
         file.sync_all().ok()?;
     }
     fs::rename(&temp, &path).ok()?;
     sync_dir(dir);
     Some(job)
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn matches_relay_host(relay_host: Option<&str>, host: &str) -> bool {
+    relay_host.is_some_and(|relay| {
+        let relay = relay.trim();
+        !relay.is_empty() && normalize_host(relay) == normalize_host(host)
+    })
+}
+
+fn auth_for_host<'a>(
+    auth: Option<&'a (String, String)>,
+    relay_host: Option<&str>,
+    host: &str,
+) -> Option<&'a (String, String)> {
+    if matches_relay_host(relay_host, host) {
+        auth
+    } else {
+        None
+    }
+}
+
+fn notify_has(notify: Option<&str>, value: &str) -> bool {
+    notify.is_some_and(|text| {
+        text.split(',')
+            .any(|item| item.trim().eq_ignore_ascii_case(value))
+    })
+}
+
+fn suppress_delayed_dsn(notify: Option<&str>) -> bool {
+    let Some(notify) = notify.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    notify
+        .split(',')
+        .any(|item| item.trim().eq_ignore_ascii_case("NEVER"))
+        || !notify
+            .split(',')
+            .any(|item| item.trim().eq_ignore_ascii_case("DELAY"))
+}
+
+fn suppress_failure_dsn(notify: Option<&str>) -> bool {
+    let Some(notify) = notify.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    notify
+        .split(',')
+        .any(|item| item.trim().eq_ignore_ascii_case("NEVER"))
+        || !notify
+            .split(',')
+            .any(|item| item.trim().eq_ignore_ascii_case("FAILURE"))
+}
+
+fn mx_error_is_permanent(message: &str) -> bool {
+    message.contains("NXDOMAIN") || message.contains("null MX")
+}
+
+fn advertises_auth(reply: &tide_smtp::Reply) -> bool {
+    reply.lines.iter().any(|line| {
+        let line = line.trim();
+        line.len() >= 4
+            && line[..4].eq_ignore_ascii_case("AUTH")
+            && (line.len() == 4 || matches!(line.as_bytes()[4], b' ' | b'='))
+    })
 }
 
 #[derive(Clone)]
@@ -766,6 +897,7 @@ fn deliver_once(
     dane: bool,
     reports: Option<&Arc<Reports>>,
     auth: Option<&(String, String)>,
+    relay_host: Option<&str>,
     job: &OutboundJob,
     raw: &[u8],
 ) -> Result<String, DeliverFailure> {
@@ -774,7 +906,13 @@ fn deliver_once(
         .rsplit_once('@')
         .map(|(_, domain)| domain)
         .ok_or_else(|| DeliverFailure::new("", "", "recipient has no domain"))?;
-    let mut hosts = resolve_mx(domain).map_err(|error| DeliverFailure::new(domain, "", error))?;
+    let mut hosts = resolve_mx(domain).map_err(|error| {
+        let mut failure = DeliverFailure::new(domain, "", error);
+        if mx_error_is_permanent(&failure.message) {
+            failure.permanent = true;
+        }
+        failure
+    })?;
     let mta_sts = policy.policy_mode(domain, &hosts, tls).map_err(|error| {
         DeliverFailure::new(domain, "", format!("MTA-STS policy error: {error}"))
             .with_policy_type("sts")
@@ -815,6 +953,7 @@ fn deliver_once(
             job,
             raw,
             auth,
+            relay_host,
         ) {
             Ok(()) => return Ok(host),
             Err(error) => {
@@ -842,7 +981,9 @@ fn deliver_host(
     job: &OutboundJob,
     raw: &[u8],
     auth: Option<&(String, String)>,
+    relay_host: Option<&str>,
 ) -> Result<(), DeliverFailure> {
+    let host_auth = auth_for_host(auth, relay_host, host);
     let mut local_ip = String::new();
     let mut last_error = String::new();
     let mut connected = None;
@@ -914,12 +1055,14 @@ fn deliver_host(
             Ok(DaneLookup::Records(records)) => records,
             Ok(DaneLookup::NoRecords) => Vec::new(),
             Ok(DaneLookup::NxDomain) => {
-                return Err(DeliverFailure::new(
+                let mut failure = DeliverFailure::new(
                     host,
                     &local_ip,
                     format!("DANE lookup failed: host {host} does not exist"),
                 )
-                .with_policy_type("tlsa"));
+                .with_policy_type("tlsa");
+                failure.permanent = true;
+                return Err(failure);
             }
             Err(error) => {
                 return Err(DeliverFailure::new(
@@ -961,7 +1104,16 @@ fn deliver_host(
                 record_tls_success(reports, job, host, policy_type, &local_ip);
             }
             let mut client = SmtpClient::new(tls_stream);
-            if let Some((user, password)) = auth {
+            let negotiated_ehlo = send_ehlo(&mut client, hostname)
+                .map_err(|error| DeliverFailure::from_send(host, &local_ip, error))?;
+            if let Some((user, password)) = host_auth {
+                if !advertises_auth(&negotiated_ehlo) {
+                    return Err(DeliverFailure::new(
+                        host,
+                        &local_ip,
+                        "SMTP AUTH is not advertised after STARTTLS",
+                    ));
+                }
                 client.auth_login(user, password).map_err(|error| {
                     DeliverFailure::new(host, &local_ip, format!("SMTP AUTH failed: {error}"))
                 })?;
@@ -978,6 +1130,13 @@ fn deliver_host(
             )
             .with_policy_type(policy_type));
         }
+    }
+    if host_auth.is_some() {
+        return Err(DeliverFailure::new(
+            host,
+            &local_ip,
+            "SMTP AUTH requires STARTTLS for the configured relay host",
+        ));
     }
     send_with_client(client, hostname, job, raw)
         .map_err(|error| DeliverFailure::from_send(host, &local_ip, error))
@@ -1405,6 +1564,7 @@ mod tests {
 
     #[test]
     fn persists_retry_state_to_disk() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let mut job = job();
         job.attempts = 4;
@@ -1413,7 +1573,10 @@ mod tests {
         job.final_log_id = Some("job".into());
         job.will_retry_until = Some(9000);
         let stored = write_job(dir.path(), job).unwrap();
-        let bytes = std::fs::read(dir.path().join(format!("{}.bin", stored.id))).unwrap();
+        let path = dir.path().join(format!("{}.bin", stored.id));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let bytes = std::fs::read(&path).unwrap();
         let loaded: OutboundJob = bincode::deserialize(&bytes).unwrap();
         assert_eq!(loaded.attempts, 4);
         assert_eq!(loaded.remote_mta.as_deref(), Some("mx.example.com"));
@@ -1558,6 +1721,85 @@ mod tests {
         assert!(text.contains("=?UTF-8?B?"));
         assert!(text.contains("<ivan@example.com>"));
         assert!(text.contains("\r\n\r\nbody"));
+    }
+
+    #[test]
+    fn outbound_auth_only_for_configured_relay_host() {
+        let auth = ("user".to_string(), "pass".to_string());
+        assert!(
+            auth_for_host(Some(&auth), Some("Relay.Example.COM."), "relay.example.com").is_some()
+        );
+        assert!(
+            auth_for_host(Some(&auth), Some("relay.example.com"), "RELAY.EXAMPLE.COM").is_some()
+        );
+        assert!(auth_for_host(Some(&auth), Some("relay.example.com"), "mx.example.com").is_none());
+        assert!(auth_for_host(Some(&auth), None, "relay.example.com").is_none());
+        assert!(auth_for_host(None, Some("relay.example.com"), "relay.example.com").is_none());
+    }
+
+    #[test]
+    fn notify_suppression_matches_rfc3461() {
+        assert!(!suppress_failure_dsn(None));
+        assert!(suppress_delayed_dsn(None));
+        assert!(!suppress_failure_dsn(Some("FAILURE")));
+        assert!(suppress_delayed_dsn(Some("FAILURE")));
+        assert!(suppress_failure_dsn(Some("DELAY")));
+        assert!(!suppress_delayed_dsn(Some("DELAY")));
+        assert!(!suppress_failure_dsn(Some("DELAY,FAILURE")));
+        assert!(!suppress_delayed_dsn(Some("DELAY,FAILURE")));
+        assert!(suppress_failure_dsn(Some("NEVER")));
+        assert!(suppress_delayed_dsn(Some("NEVER")));
+        assert!(suppress_failure_dsn(Some("SUCCESS")));
+        assert!(suppress_delayed_dsn(Some("SUCCESS")));
+        assert!(suppress_failure_dsn(Some("DELAY, NEVER")));
+        assert!(suppress_delayed_dsn(Some("DELAY, NEVER")));
+        assert!(notify_has(Some("delay,success"), "SUCCESS"));
+    }
+
+    #[test]
+    fn classifies_nxdomain_and_null_mx_as_permanent() {
+        assert!(mx_error_is_permanent(
+            &select_mx_hosts("example.com", vec![(0, String::new())]).unwrap_err()
+        ));
+        assert!(mx_error_is_permanent(
+            "MX lookup failed for example.com: NXDOMAIN"
+        ));
+        assert!(!mx_error_is_permanent(
+            "MX lookup failed for example.com: timeout"
+        ));
+    }
+
+    #[test]
+    fn bounded_queue_reports_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = bounded(2);
+        let queue = OutboundQueue {
+            tx,
+            dir: dir.path().to_path_buf(),
+        };
+        assert!(queue.has_capacity(2));
+        assert!(!queue.has_capacity(3));
+    }
+
+    #[test]
+    fn enqueue_returns_false_and_removes_file_when_queue_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = bounded(1);
+        let queue = OutboundQueue {
+            tx,
+            dir: dir.path().to_path_buf(),
+        };
+        assert!(queue.enqueue(OutboundQueue::job(
+            "alice@example.com",
+            "bob@example.com",
+            b"first".to_vec()
+        )));
+        assert!(!queue.enqueue(OutboundQueue::job(
+            "alice@example.com",
+            "carol@example.com",
+            b"second".to_vec()
+        )));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

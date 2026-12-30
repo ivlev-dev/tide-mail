@@ -139,7 +139,11 @@ impl InMemoryBackend {
         if !raw.is_empty() {
             inner.raws.insert(raw_key(account_id, &message_id), raw);
         }
-        Ok(Cursor { lane: 1, seq })
+        Ok(Cursor {
+            lane: 1,
+            seq,
+            epoch: 0,
+        })
     }
 
     pub fn store_raw(&self, account_id: &str, message_id: &str, raw: Vec<u8>) {
@@ -167,7 +171,11 @@ impl InMemoryBackend {
             .get(account_id)
             .and_then(|changes| changes.last())
             .map_or(0, |change| change.seq);
-        Cursor { lane: 1, seq }
+        Cursor {
+            lane: 1,
+            seq,
+            epoch: 0,
+        }
     }
 
     pub fn txn_cache_len(&self) -> usize {
@@ -203,6 +211,7 @@ impl SyncBackend for InMemoryBackend {
                 next_cursor = Cursor {
                     lane: cursor.lane,
                     seq: change.seq,
+                    epoch: cursor.epoch,
                 };
                 if !include_deleted && change.deleted {
                     continue;
@@ -423,6 +432,7 @@ impl SyncBackend for InMemoryBackend {
         let cursor = Cursor {
             lane: 1,
             seq: changes.last().map_or(0, |change| change.seq),
+            epoch: 0,
         };
         inner.changes.insert(account_id.to_string(), changes);
         let result = SyncPushResult {

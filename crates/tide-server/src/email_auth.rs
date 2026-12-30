@@ -230,14 +230,33 @@ pub fn sign_outbound(
     Ok(signed)
 }
 
+struct CachedKey {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
 fn key_bytes(path: &PathBuf) -> Result<Arc<Vec<u8>>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedKey>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(bytes) = cache.lock().get(path).cloned() {
-        return Ok(bytes);
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    let modified = metadata.modified().ok();
+    let len = metadata.len();
+    let mut guard = cache.lock();
+    if let Some(entry) = guard.get(path) {
+        if entry.modified == modified && entry.len == len {
+            return Ok(Arc::clone(&entry.bytes));
+        }
     }
     let bytes = Arc::new(std::fs::read(path).map_err(|error| error.to_string())?);
-    cache.lock().insert(path.clone(), Arc::clone(&bytes));
+    guard.insert(
+        path.clone(),
+        CachedKey {
+            modified,
+            len: bytes.len() as u64,
+            bytes: Arc::clone(&bytes),
+        },
+    );
     Ok(bytes)
 }
 
@@ -561,6 +580,21 @@ fn result_label(result: &DmarcResult) -> String {
 mod tests {
     use super::*;
     use crate::config::DkimSettings;
+
+    #[test]
+    fn reloads_dkim_private_key_when_file_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dkim.key");
+        let first = std::fs::read("tests/data/dkim_test.key").unwrap();
+        std::fs::write(&path, &first).unwrap();
+        let cached = key_bytes(&path).unwrap();
+        assert_eq!(cached.as_slice(), first.as_slice());
+        let mut second = first.clone();
+        second.extend_from_slice(b"\n");
+        std::fs::write(&path, &second).unwrap();
+        let reloaded = key_bytes(&path).unwrap();
+        assert_eq!(reloaded.as_slice(), second.as_slice());
+    }
 
     #[test]
     fn signs_message_with_dkim() {

@@ -3,6 +3,22 @@ use std::io;
 use monoio::io::{AsyncReadRent, AsyncWriteRentExt};
 use monoio::net::TcpStream;
 use monoio_rustls::{ServerTlsStream, TlsAcceptor};
+use std::time::Duration;
+
+pub async fn accept_tls(
+    acceptor: &TlsAcceptor,
+    stream: TcpStream,
+    timeout: Duration,
+) -> io::Result<ServerTlsStream<TcpStream>> {
+    match monoio::time::timeout(timeout, acceptor.accept(stream)).await {
+        Ok(Ok(tls)) => Ok(tls),
+        Ok(Err(error)) => Err(io::Error::other(error.to_string())),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TLS handshake timed out",
+        )),
+    }
+}
 
 pub enum Conn {
     Plain(TcpStream),
@@ -226,16 +242,13 @@ impl BufferedConn {
         self.conn.write_all(bytes).await
     }
 
-    pub async fn start_tls(&mut self, acceptor: &TlsAcceptor) -> io::Result<()> {
+    pub async fn start_tls(&mut self, acceptor: &TlsAcceptor, timeout: Duration) -> io::Result<()> {
         self.buffer.clear();
         self.start = 0;
         let conn = std::mem::replace(&mut self.conn, Conn::Empty);
         match conn {
             Conn::Plain(stream) => {
-                let tls = acceptor
-                    .accept(stream)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let tls = accept_tls(acceptor, stream, timeout).await?;
                 self.conn = Conn::Tls(Box::new(tls));
                 Ok(())
             }

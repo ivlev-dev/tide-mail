@@ -452,7 +452,13 @@ impl SmtpSession {
                 }
                 let envelope = self.envelope.as_mut().expect("checked above");
                 let recipient = match validate_address(&rcpt.to, envelope.smtputf8) {
-                    Ok(recipient) => recipient,
+                    Ok(recipient) if !recipient.is_empty() => recipient,
+                    Ok(_) => {
+                        return vec![Action::Reply(Reply::new(
+                            501,
+                            "5.1.3 Bad recipient address syntax",
+                        ))];
+                    }
                     Err(error) => {
                         return vec![Action::Reply(Reply::new(
                             553,
@@ -1281,6 +1287,14 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_null_recipient() {
+        let mut session = session();
+        session.feed_line(b"EHLO client");
+        session.feed_line(b"MAIL FROM:<a@example.com>");
+        assert_eq!(replies(&session.feed_line(b"RCPT TO:<>"))[0].code, 501);
     }
 
     #[test]

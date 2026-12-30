@@ -47,7 +47,7 @@ pub fn parse_message(
         .join("\n");
     let body_html = parsed
         .html_bodies()
-        .map(|body| body.into_owned())
+        .map(|body| crate::sanitize_html(&body))
         .collect::<Vec<_>>()
         .join("\n");
     let body_text = if body_text.trim().is_empty() {
@@ -177,6 +177,21 @@ mod tests {
         "JVBERi0xLjQK\r\n",
         "--b--\r\n",
     );
+
+    #[test]
+    fn sanitizes_html_body() {
+        let raw = concat!(
+            "From: ann@example.com\r\n",
+            "Subject: x\r\n",
+            "Content-Type: text/html\r\n\r\n",
+            "<a href=\"javascript:alert(1)\">x</a><img src=x onerror=alert(1)><p>ok</p>",
+        );
+        let message = parse_message(raw.as_bytes(), "alice", "INBOX", "m1").unwrap();
+        let html = message.body_html.unwrap();
+        assert!(!html.contains("javascript:"));
+        assert!(!html.contains("onerror"));
+        assert!(html.contains("<p>ok</p>"));
+    }
 
     #[test]
     fn parses_mime_message() {

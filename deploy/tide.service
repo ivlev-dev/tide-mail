@@ -1,0 +1,20 @@
+[Unit]
+Description=Tide Mail server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tide
+Group=tide
+ExecStart=/usr/local/bin/tide /etc/tide/tide.toml
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/data /var/lib/tide /etc/tide
+
+[Install]
+WantedBy=multi-user.target

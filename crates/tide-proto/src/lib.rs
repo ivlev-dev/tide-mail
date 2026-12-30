@@ -32,7 +32,11 @@ mod tests {
     #[test]
     fn sync_roundtrip() {
         let changes = SyncChanges {
-            next_cursor: Cursor { lane: 2, seq: 42 },
+            next_cursor: Cursor {
+                lane: 2,
+                seq: 42,
+                epoch: 0,
+            },
             changes: vec![SyncChange {
                 kind: change_kind::UPSERT,
                 message_id: "m1".into(),

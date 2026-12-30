@@ -16,6 +16,11 @@ pub struct Metrics {
     smtp_messages: AtomicU64,
     smtp_rejected: AtomicU64,
     sync_frames: AtomicU64,
+    outbound_delivered: AtomicU64,
+    outbound_failed: AtomicU64,
+    av_clean: AtomicU64,
+    av_infected: AtomicU64,
+    av_unavailable: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -39,6 +44,11 @@ impl Metrics {
             smtp_messages: AtomicU64::new(0),
             smtp_rejected: AtomicU64::new(0),
             sync_frames: AtomicU64::new(0),
+            outbound_delivered: AtomicU64::new(0),
+            outbound_failed: AtomicU64::new(0),
+            av_clean: AtomicU64::new(0),
+            av_infected: AtomicU64::new(0),
+            av_unavailable: AtomicU64::new(0),
         }
     }
 
@@ -71,6 +81,23 @@ impl Metrics {
 
     pub fn record_sync_frame(&self) {
         self.sync_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_outbound(&self, delivered: bool) {
+        if delivered {
+            self.outbound_delivered.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.outbound_failed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_av(&self, outcome: &str) {
+        let counter = match outcome {
+            "clean" => &self.av_clean,
+            "infected" => &self.av_infected,
+            _ => &self.av_unavailable,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn render(&self, messages: usize, accounts: usize, outbound: usize, scan: usize) -> String {
@@ -135,6 +162,31 @@ impl Metrics {
         out.push_str(&format!("tide_messages {messages}\n"));
         out.push_str("# TYPE tide_accounts gauge\n");
         out.push_str(&format!("tide_accounts {accounts}\n"));
+        out.push_str("# TYPE tide_outbound_delivered_total counter\n");
+        out.push_str(&format!(
+            "tide_outbound_delivered_total {}\n",
+            self.outbound_delivered.load(Ordering::Relaxed)
+        ));
+        out.push_str("# TYPE tide_outbound_failed_total counter\n");
+        out.push_str(&format!(
+            "tide_outbound_failed_total {}\n",
+            self.outbound_failed.load(Ordering::Relaxed)
+        ));
+        out.push_str("# TYPE tide_av_clean_total counter\n");
+        out.push_str(&format!(
+            "tide_av_clean_total {}\n",
+            self.av_clean.load(Ordering::Relaxed)
+        ));
+        out.push_str("# TYPE tide_av_infected_total counter\n");
+        out.push_str(&format!(
+            "tide_av_infected_total {}\n",
+            self.av_infected.load(Ordering::Relaxed)
+        ));
+        out.push_str("# TYPE tide_av_unavailable_total counter\n");
+        out.push_str(&format!(
+            "tide_av_unavailable_total {}\n",
+            self.av_unavailable.load(Ordering::Relaxed)
+        ));
         out.push_str("# TYPE tide_outbound_queue gauge\n");
         out.push_str(&format!("tide_outbound_queue {outbound}\n"));
         out.push_str("# TYPE tide_scan_queue gauge\n");
@@ -163,4 +215,25 @@ fn resident_memory() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_outbound_and_av_counters() {
+        let metrics = Metrics::new();
+        metrics.record_outbound(true);
+        metrics.record_outbound(false);
+        metrics.record_av("clean");
+        metrics.record_av("infected");
+        metrics.record_av("unavailable");
+        let rendered = metrics.render(0, 0, 0, 0);
+        assert!(rendered.contains("tide_outbound_delivered_total 1"));
+        assert!(rendered.contains("tide_outbound_failed_total 1"));
+        assert!(rendered.contains("tide_av_clean_total 1"));
+        assert!(rendered.contains("tide_av_infected_total 1"));
+        assert!(rendered.contains("tide_av_unavailable_total 1"));
+    }
 }

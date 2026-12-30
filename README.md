@@ -32,7 +32,10 @@ All-in-one почтовый сервер на Rust: SMTP с TLS/STARTTLS/implici
 cargo run -p tide-server -- tide.toml
 ```
 
-При первом запуске будет создан `tide.toml`. Заполните `[[accounts]]` и запустите снова.
+При первом запуске будет создан `tide.toml`. Заполните `[[accounts]]`
+с надежным паролем (не используйте примерные значения) и запустите снова.
+Пароль администратора задавайте через `admin_token_env` или случайный
+`admin_token` длиной не менее 32 символов; примерные токены отклоняются.
 
 ```toml
 [server]
@@ -54,12 +57,18 @@ outbound_tls = true
 dsn_enabled = true
 mta_sts = true
 dane = false
-admin_token = "change-admin-token"
+# admin_token = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ТОКЕН_ДЛИНОЙ_32+_СИМВОЛА"
+admin_token_env = "TIDE_ADMIN_TOKEN"
 # report_dir = "./data/reports"
 dmarc_reports = true
 tls_rpt = true
+require_tls = true
+allow_plaintext_sync = false
+tls_handshake_timeout_secs = 10
+smtp_data_bytes_per_minute = 67108864
 
 [tls]
+# Для production укажите cert_path и key_path.
 self_signed = true
 
 [email_auth]
@@ -72,11 +81,16 @@ enabled = true
 threshold = 5.0
 reject_threshold = 15.0
 
+[outbound]
+# relay_host = "relay.example.com"
+# auth_user = "relay-user"
+# auth_password = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ПАРОЛЬ"
+
 [burl]
 # imap_enabled = true
 # imap_hosts = ["imap.example.com"]
 # imap_user = "submit"
-# imap_password = "change-me"
+# imap_password = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ПАРОЛЬ"
 
 [dkim]
 # domain = "mail.local"
@@ -87,19 +101,26 @@ reject_threshold = 15.0
 # dkim2 = true
 # dkim2_selector = "dkim2"
 
-[[accounts]]
-email = "alice@mail.local"
-password = "change-me"
-name = "Alice"
+# Раскомментируйте и замените пароль на надежный перед запуском:
+# [[accounts]]
+# email = "alice@mail.local"
+# password = "REPLACE_WITH_STRONG_PASSWORD"
+# name = "Alice"
 ```
+
+`deploy/tide.toml` содержит только заготовку без аккаунтов: скопируйте его,
+задайте аккаунты и пароль, а `TIDE_ADMIN_TOKEN` передайте через секрет окружения.
+Права на файл конфигурации должны быть `0600` (иначе сервер предупредит в stderr).
 
 Docker:
 
 ```bash
-docker compose up --build
+TIDE_ADMIN_TOKEN="$(openssl rand -hex 32)" docker compose up --build
 ```
 
 Для io_uring в контейнере нужен `seccomp:unconfined` (уже указан в compose).
+Перед запуском отредактируйте `deploy/tide.toml`: раскомментируйте аккаунт и
+замените пароль на надежный.
 
 ## SMTP
 
@@ -110,6 +131,9 @@ docker compose up --build
 - DMARC aggregate/failure reports с `pct` и external destination verification, TLS-RPT с успешными и неуспешными сессиями.
 - Входящие письма маршрутизируются локальным аккаунтам, парсятся и индексируются.
 - Submission с внешними получателями ставит письма в outbound-очередь (если `outbound_enabled`), сверяя envelope-from с аутентифицированным пользователем.
+- AUTH PLAIN/LOGIN разрешён только в submission после TLS; входящие SMTP/SMTPS и LMTP не рекламируют AUTH, LMTP не рекламирует STARTTLS. Plaintext sync отклоняется, если явно не задан `allow_plaintext_sync = true` для разработки.
+- Outbound AUTH-креды (`[outbound] auth_user/auth_password`) отправляются только на `outbound.relay_host`; без него конфигурация с кредами отклоняется.
+- TLS/STARTTLS handshake ограничен `tls_handshake_timeout_secs` (по умолчанию 10 с); SMTP DATA ограничен `smtp_data_bytes_per_minute` (по умолчанию 64 МиБ/мин на IP).
 
 ```python
 import smtplib
@@ -217,7 +241,9 @@ E2E-тест (`crates/tide-server/tests/e2e.rs`) поднимает сервер
 - Векторный поиск: `POST /v1/messages/embedding` и `/v1/search/similar` (косинусная близость), эмбеддинги в `META embedding:<id>` и снапшоте; до 10k на шард — точный, выше — HNSW.
 - ACL на папки: READ=1/WRITE=2/MANAGE=4, общие папки в `/v1/mailboxes`, `/v1/shared/messages/list`.
 - Потоковая репликация lane-логов: `tide --replica`, snapshot + tail, автоматический promotion с fencing.
-- Rate limit, audit log, admin API и Prometheus `/metrics`.
+- Rate limit (HTTP/SMTP/SMTP DATA/sync/AUTH), audit log, admin API и Prometheus `/metrics` (по умолчанию требует admin token, `metrics_require_auth=true`).
+- TLS по умолчанию обязателен для sync/submission (`require_tls=true`, `allow_plaintext_sync=false`), graceful shutdown по SIGTERM/SIGINT, `/ready` проверяет БД/apply, HTML-санитайзер, строгий HTTP-парсер (отказ CL/TE smuggling), bounded outbound-очередь и лимиты получателей, DANE lookup `_25._tcp` (с оговоркой про DNSSEC), MTA-STS enforce/SSRF-защита, sync-протокол версии 2 (epoch в курсоре).
+- См. итоговый отчёт аудита и статус исправлений: [docs/audit-2026-12.md](docs/audit-2026-12.md).
 
 ## Roadmap
 

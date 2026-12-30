@@ -6,20 +6,35 @@ use monoio::net::{TcpListener, TcpStream};
 use parking_lot::RwLock;
 use tide_proto::{
     BlobChunk, Cursor, Frame, PutMessagePayload, SyncChanges, SyncOperation, SyncPushResult,
-    SyncReject, frame::frame_length, op_kind,
+    SyncReject,
+    frame::{frame_length, kind},
+    op_kind,
 };
 use tide_store::{Db, validate_folder_name};
 use tide_sync::{ServerSession, SyncBackend, SyncError, backend::SyncAuth as AuthProvider};
 
 use crate::app::App;
 use crate::convert::change_to_sync;
-use crate::net::{BufferedConn, Conn};
+use crate::net::{BufferedConn, Conn, accept_tls};
+use crate::shutdown;
 use crate::virus_scan::VirusScanner;
 
 const TRANSACTION_TTL_SECS: i64 = 3600;
-const TRANSACTION_LIMIT: usize = 10_000;
+const TRANSACTION_LIMIT: usize = 4096;
 const MAX_SYNC_ID_LEN: usize = 256;
 const MAX_SYNC_FOLDER_LEN: usize = 255;
+const MAX_TXN_ID_LEN: usize = 128;
+const MAX_INCLUDE_BODIES: usize = 128;
+const MAX_INCLUDE_BODIES_BYTES: usize = 8 * 1024 * 1024;
+
+fn epoch_hash(epoch: [u8; 16]) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&epoch[..8]);
+    u64::from_le_bytes(bytes)
+        ^ u64::from_be_bytes([
+            epoch[8], epoch[9], epoch[10], epoch[11], epoch[12], epoch[13], epoch[14], epoch[15],
+        ])
+}
 
 fn validate_sync_id(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > MAX_SYNC_ID_LEN || value.chars().any(char::is_control) {
@@ -33,6 +48,40 @@ fn validate_sync_folder(value: &str) -> Result<(), String> {
         return Err("invalid folder name".into());
     }
     validate_folder_name(value)
+}
+
+fn validate_txn_id(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > MAX_TXN_ID_LEN || value.chars().any(char::is_control) {
+        return Err("invalid transaction id".into());
+    }
+    Ok(())
+}
+
+fn include_bodies_within_limits(count: usize, total: usize, raw_len: usize) -> bool {
+    count < MAX_INCLUDE_BODIES && total.saturating_add(raw_len) <= MAX_INCLUDE_BODIES_BYTES
+}
+
+fn store_transaction(
+    transactions: &mut std::collections::HashMap<String, (i64, SyncPushResult)>,
+    key: String,
+    created_at: i64,
+    result: SyncPushResult,
+    now: i64,
+    limit: usize,
+) {
+    let limit = limit.max(1);
+    transactions.retain(|_, (created, _)| now - *created <= TRANSACTION_TTL_SECS);
+    while transactions.len() >= limit {
+        let Some(oldest) = transactions
+            .iter()
+            .min_by_key(|(_, (created, _))| *created)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        transactions.remove(&oldest);
+    }
+    transactions.insert(key, (created_at, result));
 }
 
 pub struct StoreSyncBackend {
@@ -57,6 +106,7 @@ impl SyncBackend for StoreSyncBackend {
         Ok(Cursor {
             lane: u32::from(cursor.lane),
             seq: cursor.seq,
+            epoch: epoch_hash(cursor.epoch),
         })
     }
 
@@ -71,40 +121,50 @@ impl SyncBackend for StoreSyncBackend {
     ) -> Result<SyncChanges, SyncError> {
         futures::executor::block_on(self.db.wait_applied())
             .map_err(|error| SyncError::Backend(error.to_string()))?;
+        let current = self.db.sync_cursor(account_id);
+        let current_epoch = epoch_hash(current.epoch);
+        if cursor.epoch != 0 && cursor.epoch != current_epoch {
+            return Err(SyncError::InvalidState(
+                "change history epoch changed; resync from cursor 0".into(),
+            ));
+        }
         let page = self.db.sync_changes(account_id, cursor.seq, limit);
         if page.history_lost {
             return Err(SyncError::InvalidState(
                 "change history was truncated; resync from cursor 0".into(),
             ));
         }
-        let changes = page
-            .entries
-            .iter()
-            .filter(|entry| {
-                if !include_deleted && entry.deleted {
-                    return false;
+        let mut changes = Vec::new();
+        let mut bodies_count = 0usize;
+        let mut bodies_bytes = 0usize;
+        for entry in &page.entries {
+            if !include_deleted && entry.deleted {
+                continue;
+            }
+            if let Some(mailbox) = mailbox {
+                if entry.mailbox != mailbox {
+                    continue;
                 }
-                if let Some(mailbox) = mailbox {
-                    if entry.mailbox != mailbox {
-                        return false;
+            }
+            let mut change = change_to_sync(entry);
+            if include_bodies && !entry.deleted {
+                if let Ok(Some(message)) = self.db.render_message(&entry.message_id) {
+                    if !include_bodies_within_limits(bodies_count, bodies_bytes, message.raw.len())
+                    {
+                        return Err(SyncError::Backend("include_bodies limit exceeded".into()));
                     }
+                    bodies_count += 1;
+                    bodies_bytes = bodies_bytes.saturating_add(message.raw.len());
+                    change.payload = message.raw;
                 }
-                true
-            })
-            .map(|entry| {
-                let mut change = change_to_sync(entry);
-                if include_bodies && !entry.deleted {
-                    if let Ok(Some(message)) = self.db.render_message(&entry.message_id) {
-                        change.payload = message.raw;
-                    }
-                }
-                change
-            })
-            .collect();
+            }
+            changes.push(change);
+        }
         Ok(SyncChanges {
             next_cursor: Cursor {
                 lane: cursor.lane,
                 seq: page.next_seq,
+                epoch: current_epoch,
             },
             changes,
             has_more: page.has_more,
@@ -117,6 +177,7 @@ impl SyncBackend for StoreSyncBackend {
         txn_id: &str,
         operations: Vec<SyncOperation>,
     ) -> Result<SyncPushResult, SyncError> {
+        validate_txn_id(txn_id).map_err(SyncError::Backend)?;
         let key = format!("{account_id}/{txn_id}");
         let now = crate::auth::now_millis() / 1000;
         {
@@ -183,15 +244,21 @@ impl SyncBackend for StoreSyncBackend {
                     });
                 match result {
                     Ok(()) => applied += 1,
-                    Err(error) => rejected.push(SyncReject {
-                        message_id: operation.message_id,
-                        code: if matches!(error, SyncError::Unauthorized(_)) {
-                            403
-                        } else {
-                            400
-                        },
-                        message: error.to_string(),
-                    }),
+                    Err(error) => {
+                        if matches!(&error, SyncError::Backend(message) if message.starts_with("unavailable:"))
+                        {
+                            return Err(error);
+                        }
+                        rejected.push(SyncReject {
+                            message_id: operation.message_id,
+                            code: if matches!(error, SyncError::Unauthorized(_)) {
+                                403
+                            } else {
+                                400
+                            },
+                            message: error.to_string(),
+                        });
+                    }
                 }
                 continue;
             }
@@ -292,10 +359,14 @@ impl SyncBackend for StoreSyncBackend {
             cursor,
         };
         let mut transactions = self.transactions.write();
-        if transactions.len() >= TRANSACTION_LIMIT {
-            transactions.retain(|_, (created_at, _)| now - *created_at <= TRANSACTION_TTL_SECS);
-        }
-        transactions.insert(key, (now, result.clone()));
+        store_transaction(
+            &mut transactions,
+            key,
+            now,
+            result.clone(),
+            now,
+            TRANSACTION_LIMIT,
+        );
         Ok(result)
     }
 
@@ -347,7 +418,7 @@ impl AuthProvider for crate::auth::Registry {
         let account = self
             .validate_token(token)
             .map_err(|error| error.to_string())?;
-        if account.id.eq_ignore_ascii_case(account_id) {
+        if account.id == account_id {
             Ok(())
         } else {
             Err("account mismatch".into())
@@ -358,7 +429,17 @@ impl AuthProvider for crate::auth::Registry {
 pub async fn serve_sync(app: Arc<App>, listener: TcpListener, use_tls: bool) {
     let backend = StoreSyncBackend::new(app.db.clone(), app.antivirus.clone());
     loop {
-        match listener.accept().await {
+        if shutdown::is_shutdown_requested() {
+            return;
+        }
+        let accepted =
+            match monoio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+        match accepted {
             Ok((stream, peer)) => {
                 let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
@@ -404,22 +485,25 @@ async fn handle_connection(
     {
         return Ok(());
     }
+    if !use_tls && !app.config.server.allow_plaintext_sync {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "sync requires TLS",
+        ));
+    }
     let conn = if use_tls {
         let Some(acceptor) = app.tls.as_ref() else {
             return Err(std::io::Error::other("TLS is not configured"));
         };
-        Conn::Tls(Box::new(
-            acceptor
-                .accept(stream)
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?,
-        ))
+        let timeout = crate::tls::handshake_timeout(app.config.server.tls_handshake_timeout_secs);
+        Conn::Tls(Box::new(accept_tls(acceptor, stream, timeout).await?))
     } else {
         Conn::Plain(stream)
     };
     let mut conn = BufferedConn::new(conn);
     let auth: Arc<dyn AuthProvider> = app.registry.clone();
     let mut session = ServerSession::new(backend, auth, app.config.server.hostname.clone());
+    let mut session_token: Option<String> = None;
     loop {
         if app.security.enabled
             && !app.security.rate_limiter.allow(
@@ -430,7 +514,7 @@ async fn handle_connection(
         {
             return Ok(());
         }
-        let frame =
+        let mut frame =
             match monoio::time::timeout(std::time::Duration::from_secs(300), read_frame(&mut conn))
                 .await
             {
@@ -439,6 +523,37 @@ async fn handle_connection(
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Ok(()),
             };
+        if let Some(token) = session_token.as_deref() {
+            if app.registry.validate_token(token).is_err() {
+                let error = tide_sync::error_frame(
+                    tide_proto::error_code::UNAUTHORIZED,
+                    "token expired or revoked",
+                );
+                let encoded = error
+                    .encode()
+                    .map_err(|_| std::io::Error::other("frame encode failed"))?;
+                conn.write_all(&encoded).await?;
+                return Ok(());
+            }
+        }
+        let mut pending_token = None;
+        if frame.kind == kind::AUTH {
+            if let Ok(auth) = tide_proto::SyncAuth::decode(&frame.payload) {
+                if let Ok(account) = app.registry.validate_token(&auth.token) {
+                    if account.id.eq_ignore_ascii_case(&auth.account_id) {
+                        let canonical = tide_proto::SyncAuth {
+                            account_id: account.id,
+                            token: auth.token.clone(),
+                            device_id: auth.device_id,
+                        };
+                        if let Ok(payload) = canonical.encode() {
+                            frame = Frame::new(frame.kind, payload);
+                        }
+                        pending_token = Some(auth.token);
+                    }
+                }
+            }
+        }
         app.metrics.record_sync_frame();
         let handle = monoio::spawn_blocking(move || {
             let frames = session.handle(frame);
@@ -448,6 +563,9 @@ async fn handle_connection(
             .await
             .map_err(|_| std::io::Error::other("blocking task canceled"))?;
         session = returned;
+        if frames.iter().any(|frame| frame.kind == kind::AUTH_OK) {
+            session_token = pending_token;
+        }
         for frame in frames {
             let encoded = frame
                 .encode()
@@ -510,6 +628,30 @@ mod tests {
     }
 
     #[test]
+    fn auth_requires_canonical_account_and_checks_revocation() {
+        use crate::auth::Registry;
+        use crate::config::AccountConfig;
+        let registry = Registry::new(
+            &[AccountConfig {
+                email: "Alice@Example.com".into(),
+                password: "secret".into(),
+                name: "Alice".into(),
+            }],
+            1,
+        )
+        .unwrap();
+        let token = registry.issue_token("alice@example.com");
+        assert!(AuthProvider::authenticate(&*registry, "alice@example.com", &token, "dev").is_ok());
+        assert!(
+            AuthProvider::authenticate(&*registry, "ALICE@example.com", &token, "dev").is_err()
+        );
+        registry.revoke_token(&token);
+        assert!(
+            AuthProvider::authenticate(&*registry, "alice@example.com", &token, "dev").is_err()
+        );
+    }
+
+    #[test]
     fn repeated_put_is_idempotent_across_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mail.tide");
@@ -526,6 +668,100 @@ mod tests {
         assert_eq!(second.applied, 1);
         assert!(second.rejected.is_empty());
         drop(second_backend);
+    }
+
+    #[test]
+    fn rejects_invalid_transaction_id_and_evicts_old_transactions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let backend = backend(&path);
+        assert!(
+            backend
+                .push("alice", &"t".repeat(MAX_TXN_ID_LEN + 1), Vec::new())
+                .is_err()
+        );
+        assert!(backend.push("alice", "", Vec::new()).is_err());
+        assert!(validate_txn_id("txn-1").is_ok());
+        let mut map = std::collections::HashMap::new();
+        for index in 0..3 {
+            store_transaction(
+                &mut map,
+                format!("k{index}"),
+                index,
+                SyncPushResult::default(),
+                10,
+                2,
+            );
+        }
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("k0"));
+        assert!(map.contains_key("k1"));
+        assert!(map.contains_key("k2"));
+    }
+
+    #[test]
+    fn bounds_include_bodies_limits() {
+        assert!(include_bodies_within_limits(0, 0, MAX_INCLUDE_BODIES_BYTES));
+        assert!(!include_bodies_within_limits(
+            0,
+            0,
+            MAX_INCLUDE_BODIES_BYTES + 1
+        ));
+        assert!(!include_bodies_within_limits(MAX_INCLUDE_BODIES, 0, 1));
+        assert!(!include_bodies_within_limits(
+            0,
+            MAX_INCLUDE_BODIES_BYTES,
+            1
+        ));
+    }
+
+    #[test]
+    fn scanner_unavailable_is_retryable_and_infected_is_rejected() {
+        use crate::config::AntivirusSettings;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.tide");
+        let db = Db::open(
+            &path,
+            StoreOptions::default()
+                .with_data_lanes(2)
+                .with_lane_capacity(4 * 1024 * 1024),
+        )
+        .unwrap();
+        let unavailable = Arc::new(VirusScanner::new(AntivirusSettings {
+            enabled: true,
+            async_scan: false,
+            clamav_addr: Some("127.0.0.1:1".into()),
+            command: None,
+            quarantine_folder: "Quarantine".into(),
+            infected_folder: "Virus".into(),
+        }));
+        let backend = StoreSyncBackend::new(db.clone(), Some(unavailable));
+        let error = backend
+            .push("alice", "txn-unavailable", vec![put("m1")])
+            .unwrap_err();
+        assert!(error.to_string().contains("unavailable"));
+        assert!(tide_sync::is_retryable(&error));
+
+        let script = directory.path().join("scan.sh");
+        std::fs::write(&script, "#!/bin/sh\necho FOUND\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let infected = Arc::new(VirusScanner::new(AntivirusSettings {
+            enabled: true,
+            async_scan: false,
+            clamav_addr: None,
+            command: Some(script.display().to_string()),
+            quarantine_folder: "Quarantine".into(),
+            infected_folder: "Virus".into(),
+        }));
+        let backend = StoreSyncBackend::new(db, Some(infected));
+        let result = backend
+            .push("alice", "txn-infected", vec![put("m2")])
+            .unwrap();
+        assert_eq!(result.applied, 0);
+        assert_eq!(result.rejected.len(), 1);
+        assert_eq!(result.rejected[0].code, 400);
+        assert!(result.rejected[0].message.contains("infected"));
     }
 
     #[test]

@@ -19,17 +19,18 @@ snapshot_interval_secs = 300
 dmarc_reports = true
 tls_rpt = true
 metrics_enabled = true
-# admin_token = "change-me"
+admin_token_env = "TIDE_ADMIN_TOKEN"
 # backup_dir = "/data/backups"
 # fencing_path = "/shared/tide/primary.lock"
 
 [outbound]
+# relay_host = "relay.example.com"
 # auth_user = "relay-user"
-# auth_password = "change-me"
+# auth_password = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ПАРОЛЬ"
 
 [replica]
 # primary_url = "https://mail-primary.example.com:8080"
-# admin_token = "change-me"
+# admin_token = "ВСТАВЬТЕ_СЛУЧАЙНЫЙ_ТОКЕН_ДЛИНОЙ_32+_СИМВОЛА"
 # poll_interval_ms = 1000
 # auto_promote = true
 # promote_after_secs = 30
@@ -74,7 +75,8 @@ reject_dmarc_fail = false
 # selector = "default"
 # private_key_path = "/etc/tide/dkim.key"
 
-[[accounts]]
-email = "alice@mail.local"
-password = "change-me"
-name = "Alice"
+# Раскомментируйте и замените пароль на надежный перед запуском:
+# [[accounts]]
+# email = "alice@mail.local"
+# password = "REPLACE_WITH_STRONG_PASSWORD"
+# name = "Alice"

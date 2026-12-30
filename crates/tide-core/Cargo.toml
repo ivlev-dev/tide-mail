@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ammonia = "4"
 base64.workspace = true
 mail-parser.workspace = true
 serde.workspace = true

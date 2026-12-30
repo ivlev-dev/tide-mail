@@ -115,7 +115,14 @@ mod tests {
             ClientEvent::Changes(changes) => {
                 assert_eq!(changes.changes.len(), 1);
                 assert_eq!(changes.changes[0].change_kind_name(), change_kind::UPSERT);
-                assert_eq!(changes.next_cursor, Cursor { lane: 1, seq: 1 });
+                assert_eq!(
+                    changes.next_cursor,
+                    Cursor {
+                        lane: 1,
+                        seq: 1,
+                        epoch: 0
+                    }
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -158,7 +165,16 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         let request = client
-            .pull_frame_at("alice", Cursor { lane: 1, seq: 0 }, 10, None)
+            .pull_frame_at(
+                "alice",
+                Cursor {
+                    lane: 1,
+                    seq: 0,
+                    epoch: 0,
+                },
+                10,
+                None,
+            )
             .unwrap();
         let frames = server.handle(request);
         match client.handle(frames[0].clone()).unwrap() {
@@ -201,7 +217,16 @@ mod tests {
             ClientEvent::Push(_)
         ));
         let request = client
-            .pull_frame_at("alice", Cursor { lane: 1, seq: 0 }, 10, None)
+            .pull_frame_at(
+                "alice",
+                Cursor {
+                    lane: 1,
+                    seq: 0,
+                    epoch: 0,
+                },
+                10,
+                None,
+            )
             .unwrap();
         let frames = server.handle(request);
         match client.handle(frames[0].clone()).unwrap() {
@@ -296,7 +321,11 @@ mod tests {
             client.handle(frames[0].clone()).unwrap(),
             ClientEvent::Push(_)
         ));
-        client.set_cursor(Cursor { lane: 1, seq: 1 });
+        client.set_cursor(Cursor {
+            lane: 1,
+            seq: 1,
+            epoch: 0,
+        });
         let frames = server.handle(client.watch_frame("alice", 80).unwrap());
         match client.handle(frames[0].clone()).unwrap() {
             ClientEvent::Event(event) => {
@@ -313,7 +342,16 @@ mod tests {
         let (mut server, mut client, backend, _) = setup();
         let frames = server.handle(
             client
-                .pull_frame_at("alice", Cursor { lane: 1, seq: 0 }, 10, None)
+                .pull_frame_at(
+                    "alice",
+                    Cursor {
+                        lane: 1,
+                        seq: 0,
+                        epoch: 0,
+                    },
+                    10,
+                    None,
+                )
                 .unwrap(),
         );
         assert!(matches!(
@@ -322,11 +360,25 @@ mod tests {
         ));
         let frames = server.handle(client.ack_frame("alice").unwrap());
         assert_eq!(frames.len(), 1);
-        assert_eq!(server.acked_cursor(), Cursor { lane: 1, seq: 1 });
+        assert_eq!(
+            server.acked_cursor(),
+            Cursor {
+                lane: 1,
+                seq: 1,
+                epoch: 0
+            }
+        );
         match client.handle(frames[0].clone()).unwrap() {
             ClientEvent::Changes(changes) => {
                 assert!(changes.changes.is_empty());
-                assert_eq!(changes.next_cursor, Cursor { lane: 1, seq: 1 });
+                assert_eq!(
+                    changes.next_cursor,
+                    Cursor {
+                        lane: 1,
+                        seq: 1,
+                        epoch: 0
+                    }
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -347,8 +399,13 @@ mod tests {
         );
         match client.handle(frames[0].clone()).unwrap() {
             ClientEvent::Changes(changes) => {
-                assert_eq!(changes.changes.len(), 1);
-                assert_eq!(changes.changes[0].message_id, "m2");
+                assert_eq!(changes.changes.len(), 2);
+                assert!(
+                    changes
+                        .changes
+                        .iter()
+                        .any(|change| change.message_id == "m2")
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -438,7 +495,18 @@ mod tests {
         }
         let frames = server.handle(
             client
-                .pull_frame_at_with("alice", Cursor { lane: 1, seq: 0 }, 10, None, false, true)
+                .pull_frame_at_with(
+                    "alice",
+                    Cursor {
+                        lane: 1,
+                        seq: 0,
+                        epoch: 0,
+                    },
+                    10,
+                    None,
+                    false,
+                    true,
+                )
                 .unwrap(),
         );
         match client.handle(frames[0].clone()).unwrap() {
@@ -651,10 +719,10 @@ mod tests {
         let error = error_payload(&frames[0]);
         assert_eq!(error.code, 409);
         assert_eq!(server.state(), "await_hello");
-        let frames = server.handle(hello_frame(2, REQUIRED_CAPABILITIES));
+        let frames = server.handle(hello_frame(3, REQUIRED_CAPABILITIES));
         let error = error_payload(&frames[0]);
         assert_eq!(error.code, 409);
-        let frames = server.handle(hello_frame(1, REQUIRED_CAPABILITIES));
+        let frames = server.handle(hello_frame(2, REQUIRED_CAPABILITIES));
         assert_eq!(frames[0].kind, kind::HELLO_OK);
         assert_eq!(server.state(), "await_auth");
     }
@@ -712,7 +780,7 @@ mod tests {
 
         let backend: Arc<dyn SyncBackend> = Arc::new(FailingBackend);
         let mut server = ServerSession::new(backend, Arc::new(AllowAllAuth), "tide-server");
-        server.handle(hello_frame(1, REQUIRED_CAPABILITIES));
+        server.handle(hello_frame(2, REQUIRED_CAPABILITIES));
         let auth = AuthPayload {
             account_id: "alice".into(),
             token: "token".into(),
@@ -781,7 +849,11 @@ mod tests {
             txn_id: "txn-other".into(),
             applied: 0,
             rejected: Vec::new(),
-            cursor: Cursor { lane: 1, seq: 1 },
+            cursor: Cursor {
+                lane: 1,
+                seq: 1,
+                epoch: 0,
+            },
         };
         let result = client.handle(Frame::new(kind::PUSH_OK, push_ok.encode().unwrap()));
         assert!(matches!(result, Err(SyncError::InvalidState(_))));
@@ -795,7 +867,14 @@ mod tests {
             client.handle(frames[0].clone()).unwrap(),
             ClientEvent::Changes(_)
         ));
-        assert_eq!(client.cursor(), Cursor { lane: 1, seq: 1 });
+        assert_eq!(
+            client.cursor(),
+            Cursor {
+                lane: 1,
+                seq: 1,
+                epoch: 0
+            }
+        );
         let hello = client.hello_frame();
         assert_eq!(hello.kind, kind::HELLO);
         let mut server = ServerSession::new(backend, Arc::new(AllowAllAuth), "tide-server-2");
@@ -807,7 +886,14 @@ mod tests {
         let auth = client.resume_frame().unwrap();
         let frames = server.handle(auth);
         match client.handle(frames[0].clone()).unwrap() {
-            ClientEvent::Auth(auth) => assert_eq!(auth.cursor, Cursor { lane: 1, seq: 1 }),
+            ClientEvent::Auth(auth) => assert_eq!(
+                auth.cursor,
+                Cursor {
+                    lane: 1,
+                    seq: 1,
+                    epoch: 0
+                }
+            ),
             other => panic!("unexpected {other:?}"),
         }
         assert!(client.is_ready());

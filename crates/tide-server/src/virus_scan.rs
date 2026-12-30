@@ -138,18 +138,17 @@ fn scan_command(command: &str, raw: &[u8]) -> ScanOutcome {
     if text.contains("FOUND") {
         return ScanOutcome::Infected(text.trim().to_string());
     }
+    if output.status.success() {
+        return ScanOutcome::Clean;
+    }
     if let Some(error) = input_error {
         return ScanOutcome::Unavailable(error);
     }
-    if output.status.success() {
-        ScanOutcome::Clean
-    } else {
-        ScanOutcome::Unavailable(format!(
-            "scanner exited with {}: {}",
-            output.status,
-            text.trim()
-        ))
-    }
+    ScanOutcome::Unavailable(format!(
+        "scanner exited with {}: {}",
+        output.status,
+        text.trim()
+    ))
 }
 
 pub(crate) fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {

@@ -8,6 +8,8 @@ services:
       - "465:465"
       - "5870:5870"
       - "9093:9093"
+    environment:
+      TIDE_ADMIN_TOKEN: ${TIDE_ADMIN_TOKEN:-}
     volumes:
       - ./deploy:/etc/tide:ro
       - tide-data:/data

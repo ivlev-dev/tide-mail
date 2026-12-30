@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::config::BurlSettings;
-use crate::net::{BufferedConn, Conn};
+use crate::net::{BufferedConn, Conn, accept_tls};
+use crate::shutdown;
 
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -24,7 +25,17 @@ pub async fn serve_smtp(
     lmtp: bool,
 ) {
     loop {
-        match listener.accept().await {
+        if shutdown::is_shutdown_requested() {
+            return;
+        }
+        let accepted =
+            match monoio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+        match accepted {
             Ok((stream, peer)) => {
                 let _ = stream.set_nodelay(true);
                 let app = Arc::clone(&app);
@@ -54,6 +65,42 @@ pub async fn serve_smtp(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn session_config(
+    hostname: String,
+    submission: bool,
+    implicit_tls: bool,
+    lmtp: bool,
+    tls_available: bool,
+    require_tls: bool,
+    burl_imap: bool,
+) -> SmtpConfig {
+    let mut config = if submission {
+        SmtpConfig::submission(hostname)
+    } else {
+        SmtpConfig {
+            hostname,
+            lmtp,
+            require_auth: false,
+            ..SmtpConfig::default()
+        }
+    };
+    if !submission {
+        config.auth_mechanisms.clear();
+    }
+    if lmtp {
+        config.enable_starttls = false;
+    }
+    config.enable_burl_imap = burl_imap;
+    config.enable_starttls = config.enable_starttls && tls_available && !implicit_tls;
+    config.allow_insecure_auth = !require_tls;
+    config
+}
+
+fn dmarc_should_quarantine(disposition: &str) -> bool {
+    disposition != "none"
+}
+
 async fn handle_connection(
     app: Arc<App>,
     stream: TcpStream,
@@ -75,29 +122,21 @@ async fn handle_connection(
         let Some(acceptor) = app.tls.as_ref() else {
             return Ok(());
         };
-        Conn::Tls(Box::new(
-            acceptor
-                .accept(stream)
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?,
-        ))
+        let timeout = crate::tls::handshake_timeout(app.config.server.tls_handshake_timeout_secs);
+        Conn::Tls(Box::new(accept_tls(acceptor, stream, timeout).await?))
     } else {
         Conn::plain(stream)
     };
     let mut conn = BufferedConn::new(conn);
-    let mut config = if submission {
-        SmtpConfig::submission(app.config.server.hostname.clone())
-    } else {
-        SmtpConfig {
-            hostname: app.config.server.hostname.clone(),
-            lmtp,
-            require_auth: false,
-            ..SmtpConfig::default()
-        }
-    };
-    config.enable_burl_imap = app.config.burl.imap_enabled;
-    config.enable_starttls = app.tls.is_some() && !implicit_tls;
-    config.allow_insecure_auth = app.tls.is_none();
+    let config = session_config(
+        app.config.server.hostname.clone(),
+        submission,
+        implicit_tls,
+        lmtp,
+        app.tls.is_some(),
+        app.config.server.require_tls,
+        app.config.burl.imap_enabled,
+    );
     let (mut session, greeting) = SmtpSession::new(config);
     if implicit_tls {
         session.tls_established();
@@ -137,7 +176,9 @@ async fn handle_connection(
                     let Some(acceptor) = app.tls.as_ref() else {
                         return Ok(());
                     };
-                    if let Err(error) = conn.start_tls(acceptor).await {
+                    let timeout =
+                        crate::tls::handshake_timeout(app.config.server.tls_handshake_timeout_secs);
+                    if let Err(error) = conn.start_tls(acceptor, timeout).await {
                         eprintln!("smtp starttls: {error}");
                         return Ok(());
                     }
@@ -233,6 +274,19 @@ async fn handle_connection(
                     actions.extend(session.feed_bdat_chunk(&chunk, last));
                 }
                 Action::Deliver { envelope, data } => {
+                    if app.security.enabled
+                        && !app.security.rate_limiter.allow_bytes(
+                            &format!("smtp:bytes:{peer}"),
+                            data.len() as u64,
+                            app.security.smtp_data_bytes_pm,
+                            std::time::Duration::from_secs(60),
+                        )
+                    {
+                        let reply = tide_smtp::Reply::new(452, "4.7.0 Too much message data");
+                        app.metrics.record_smtp(false);
+                        conn.write_all(&reply.to_wire()).await?;
+                        continue;
+                    }
                     let helo = session.helo().unwrap_or("unknown").to_string();
                     let max_hops = session.config().max_hops;
                     let authenticated = session.authenticated_user().map(str::to_string);
@@ -578,11 +632,11 @@ fn fetch_imap(url: &str, limit: usize, burl: &BurlSettings) -> Result<Vec<u8>, (
     if addresses.is_empty() {
         return Err((451, "4.4.1 IMAP host has no addresses".to_string()));
     }
-    if addresses
-        .iter()
-        .any(|address| blocked_ip(address.ip()))
-    {
-        return Err((451, "4.4.1 IMAP host resolves to a blocked address".to_string()));
+    if addresses.iter().any(|address| blocked_ip(address.ip())) {
+        return Err((
+            451,
+            "4.4.1 IMAP host resolves to a blocked address".to_string(),
+        ));
     }
     let mut socket = None;
     let mut last_error = String::new();
@@ -880,7 +934,7 @@ async fn deliver(
                     dmarc_quarantine = verification
                         .dmarc
                         .as_ref()
-                        .is_some_and(|info| info.disposition == "quarantine");
+                        .is_some_and(|info| dmarc_should_quarantine(&info.disposition));
                     if app.config.email_auth.reject_spf_fail {
                         if verification.spf_temp_error {
                             return tide_smtp::Reply::new(451, "4.7.23 SPF temporary failure");
@@ -988,8 +1042,11 @@ async fn deliver(
             let raw = data.clone();
             let handle = monoio::spawn_blocking(move || scanner.scan_checked(&raw));
             match handle.await {
-                Ok(crate::virus_scan::ScanOutcome::Clean) => {}
+                Ok(crate::virus_scan::ScanOutcome::Clean) => {
+                    app.metrics.record_av("clean");
+                }
                 Ok(crate::virus_scan::ScanOutcome::Infected(error)) => {
+                    app.metrics.record_av("infected");
                     eprintln!("antivirus rejected message: {error}");
                     return tide_smtp::Reply::new(
                         550,
@@ -997,6 +1054,7 @@ async fn deliver(
                     );
                 }
                 Ok(crate::virus_scan::ScanOutcome::Unavailable(error)) => {
+                    app.metrics.record_av("unavailable");
                     eprintln!("antivirus unavailable: {error}");
                     return tide_smtp::Reply::new(
                         451,
@@ -1070,6 +1128,9 @@ async fn deliver(
                 "5.7.1 Outbound delivery is not enabled on this server",
             );
         };
+        if !outbound.has_capacity(remote.len()) {
+            return tide_smtp::Reply::new(451, "4.3.0 Outbound queue is full");
+        }
         for recipient in &remote {
             let mut job = crate::outbound::OutboundQueue::job(
                 envelope.from.clone(),
@@ -1222,6 +1283,32 @@ mod tests {
         assert_eq!(extract_urlfetch_body(response).unwrap(), b"hello");
         let nil = b"* URLFETCH \"imap://x/INBOX/;UID=1;URLAUTH=submit+user\" NIL\r\na2 OK done\r\n";
         assert!(extract_urlfetch_body(nil).is_none());
+    }
+
+    #[test]
+    fn restricts_inbound_and_lmtp_session_config() {
+        let inbound = session_config("mail.local".into(), false, false, false, true, true, false);
+        assert!(inbound.auth_mechanisms.is_empty());
+        assert!(inbound.enable_starttls);
+        assert!(!inbound.allow_insecure_auth);
+        let smtps = session_config("mail.local".into(), false, true, false, true, true, false);
+        assert!(smtps.auth_mechanisms.is_empty());
+        assert!(!smtps.enable_starttls);
+        let lmtp = session_config("mail.local".into(), false, false, true, true, true, false);
+        assert!(lmtp.auth_mechanisms.is_empty());
+        assert!(!lmtp.enable_starttls);
+        let submission = session_config("mail.local".into(), true, false, false, true, true, false);
+        assert!(!submission.auth_mechanisms.is_empty());
+        assert!(!submission.allow_insecure_auth);
+        let dev = session_config("mail.local".into(), true, false, false, false, false, false);
+        assert!(dev.allow_insecure_auth);
+    }
+
+    #[test]
+    fn dmarc_reject_without_reject_flag_is_quarantined() {
+        assert!(dmarc_should_quarantine("quarantine"));
+        assert!(dmarc_should_quarantine("reject"));
+        assert!(!dmarc_should_quarantine("none"));
     }
 
     #[test]

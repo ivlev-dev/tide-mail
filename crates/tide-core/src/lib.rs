@@ -4,6 +4,10 @@ pub mod render;
 pub use mime::{MimeError, parse_message};
 pub use render::render_raw;
 
+pub fn sanitize_html(html: &str) -> String {
+    ammonia::clean(html)
+}
+
 use serde::{Deserialize, Serialize};
 use silent_protocol::SilentProto;
 

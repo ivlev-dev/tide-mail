@@ -109,6 +109,9 @@ pub fn run(config: &Config, options: StoreOptions) -> Result<Promoted, Replicati
     let mut last_contact = Instant::now();
     let mut synced = data_path.exists() && state_path.exists();
     loop {
+        if crate::shutdown::is_shutdown_requested() {
+            std::process::exit(0);
+        }
         match tail_once(
             &client,
             config,

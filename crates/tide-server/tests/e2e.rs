@@ -7,8 +7,8 @@ use silent_protocol::SilentProto;
 use tide_proto::{
     AttachmentData, AuthRequest, AuthResponse, Cursor, FlagsRequest, FolderCreateRequest,
     FolderListRequest, GetMessageRequest, GetMessageResponse, ListRequest, ListResponse,
-    MailboxListResponse, PutMessagePayload, SearchRequest, SearchResponse, SendResponse,
-    SendWithAttachmentsRequest, SyncOperation, flags_mode, op_kind,
+    MailboxListResponse, PutMessagePayload, SearchRequest, SearchResponse, SendRequest,
+    SendResponse, SendWithAttachmentsRequest, SyncOperation, flags_mode, op_kind,
 };
 use tide_smtp::SmtpClient;
 use tide_store::{Db, StoreOptions};
@@ -54,6 +54,7 @@ http_addr = "127.0.0.1:{http_port}"
 smtp_addr = "127.0.0.1:{smtp_port}"
 submission_addr = ""
 sync_addr = "127.0.0.1:{sync_port}"
+allow_plaintext_sync = true
 token_ttl_hours = 24
 outbound_enabled = false
 admin_token = "test-admin-token"
@@ -345,7 +346,16 @@ fn smtp_http_and_sync_end_to_end() {
     let event = client.handle(read_frame(&mut stream)).unwrap();
     assert!(matches!(event, ClientEvent::Auth(_)));
     let pull = client
-        .pull_frame_at("alice@mail.local", Cursor { lane: 1, seq: 0 }, 100, None)
+        .pull_frame_at(
+            "alice@mail.local",
+            Cursor {
+                lane: 1,
+                seq: 0,
+                epoch: 0,
+            },
+            100,
+            None,
+        )
         .unwrap();
     write_frame(&mut stream, pull);
     let event = client.handle(read_frame(&mut stream)).unwrap();
@@ -519,6 +529,7 @@ http_addr = "127.0.0.1:{http}"
 smtp_addr = ""
 submission_addr = ""
 sync_addr = ""
+allow_plaintext_sync = true
 token_ttl_hours = 24
 outbound_enabled = false
 admin_token = "test-admin-token"
@@ -607,6 +618,7 @@ http_addr = "127.0.0.1:{http}"
 smtp_addr = ""
 submission_addr = ""
 sync_addr = ""
+allow_plaintext_sync = true
 token_ttl_hours = 24
 outbound_enabled = false
 admin_token = "test-admin-token"
@@ -681,4 +693,161 @@ allow_http = true
     let _ = child.kill();
     let _ = child.wait();
     assert!(promoted, "replica did not promote");
+}
+
+fn raw_http_request(address: &str, request: &[u8]) -> (u16, String) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(request).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    let headers = String::from_utf8_lossy(&response[..split]).to_string();
+    let status = headers
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    (status, headers)
+}
+
+#[test]
+fn health_ready_and_http_framing_limits() {
+    let server = start_server();
+    let (status, body) = http_request(&server.http, "GET", "/health", None, b"");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"ok\""));
+    let (status, body) = http_request(&server.http, "GET", "/ready", None, b"");
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("\"ready\""));
+    let conflicting = format!(
+        "POST /v1/auth/login HTTP/1.1\r\nHost: {}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}",
+        server.http
+    );
+    let (status, _) = raw_http_request(&server.http, conflicting.as_bytes());
+    assert_eq!(status, 400);
+    let te_and_cl = format!(
+        "POST /v1/auth/login HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        server.http
+    );
+    let (status, _) = raw_http_request(&server.http, te_and_cl.as_bytes());
+    assert_eq!(status, 400);
+    let oversized = format!(
+        "POST /v1/auth/login HTTP/1.1\r\nHost: {}\r\nContent-Length: 67108865\r\n\r\n",
+        server.http
+    );
+    let (status, _) = raw_http_request(&server.http, oversized.as_bytes());
+    assert_eq!(status, 413);
+    let (status, _) = http_request(&server.http, "GET", "/metrics", None, b"");
+    assert_eq!(status, 403);
+}
+
+#[test]
+fn inbound_smtp_does_not_advertise_auth() {
+    let server = start_server();
+    let mut smtp = SmtpClient::connect(server.smtp.as_str()).unwrap();
+    assert_eq!(smtp.read_reply().unwrap().code, 220);
+    let reply = smtp.ehlo("client.local").unwrap();
+    assert!(
+        !reply
+            .lines
+            .iter()
+            .any(|line| line.trim_start().starts_with("AUTH")),
+        "inbound SMTP advertised AUTH: {:?}",
+        reply.lines
+    );
+    smtp.quit().unwrap();
+}
+
+#[test]
+fn http_send_enforces_outbound_and_recipient_limits() {
+    let server = start_server();
+    let (token, _) = login(&server);
+    let mailboxes = tide_proto::MailboxListRequest {
+        account_id: "alice@mail.local".into(),
+    };
+    assert_eq!(
+        http_request(
+            &server.http,
+            "POST",
+            "/v1/mailboxes",
+            Some(&token),
+            &mailboxes.encode().unwrap(),
+        )
+        .0,
+        200
+    );
+    let raw =
+        b"From: alice@mail.local\r\nTo: bob@example.com\r\nSubject: External\r\n\r\nbody".to_vec();
+    let external = SendRequest {
+        account_id: "alice@mail.local".into(),
+        envelope_from: "alice@mail.local".into(),
+        envelope_to: vec!["bob@example.com".into()],
+        raw: raw.clone(),
+        mailbox: None,
+    };
+    let (status, _) = http_request(
+        &server.http,
+        "POST",
+        "/v1/send",
+        Some(&token),
+        &external.encode().unwrap(),
+    );
+    assert_eq!(status, 400);
+    let too_many = SendRequest {
+        account_id: "alice@mail.local".into(),
+        envelope_from: "alice@mail.local".into(),
+        envelope_to: vec!["alice@mail.local".into(); 101],
+        raw,
+        mailbox: None,
+    };
+    let (status, _) = http_request(
+        &server.http,
+        "POST",
+        "/v1/send",
+        Some(&token),
+        &too_many.encode().unwrap(),
+    );
+    assert_eq!(status, 400);
+    let sent = ListRequest {
+        account_id: "alice@mail.local".into(),
+        mailbox: Some("Sent".into()),
+        limit: 10,
+        ..ListRequest::default()
+    };
+    let (status, body) = http_request(
+        &server.http,
+        "POST",
+        "/v1/messages/list",
+        Some(&token),
+        &sent.encode().unwrap(),
+    );
+    assert_eq!(status, 200);
+    assert!(ListResponse::decode(&body).unwrap().messages.is_empty());
+}
+
+#[test]
+fn sigterm_shuts_down_within_timeout() {
+    let mut server = start_server();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        unsafe { libc::kill(server.child.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let mut exited = None;
+    for _ in 0..160 {
+        match server.child.try_wait().unwrap() {
+            Some(status) => {
+                exited = Some(status);
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let status = exited.expect("server did not exit on SIGTERM");
+    assert!(status.success(), "unexpected exit status: {status}");
+    assert!(started.elapsed() < Duration::from_secs(8));
 }
